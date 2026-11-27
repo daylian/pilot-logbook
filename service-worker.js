@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pilot-logbook-v12';
+const CACHE_NAME = 'pilot-logbook-v16';
 
 const ASSETS_TO_CACHE = [
     './',
@@ -34,6 +34,13 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+    const url = new URL(event.request.url);
+    // Live data (roster feed, proxy) must always come from the network — never cache it
+    if (event.request.method !== 'GET' ||
+        /navblue|roster|ashx|workers\.dev/i.test(url.href) ||
+        (url.origin !== self.location.origin && url.search && url.search.length > 1)) {
+        return;
+    }
     event.respondWith(
         caches.match(event.request).then((cachedResponse) => {
             if (cachedResponse) return cachedResponse;

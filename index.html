@@ -79,7 +79,7 @@
     </script>
 
     <script type="text/babel">
-        const { useState, useEffect, useRef } = React;
+        const { useState, useEffect, useRef, useMemo } = React;
         
         // Aircraft Database
         const AIRCRAFT_DB = {
@@ -159,38 +159,6 @@
         };
 
         // --- Photo capture helpers (grayscale + threshold + crop, all client-side) ---
-        const GUIDE_BOXES = {
-            registration: { xPct: 0.08, yPct: 0.35, wPct: 0.84, hPct: 0.28 },
-            fms:          { xPct: 0.05, yPct: 0.20, wPct: 0.90, hPct: 0.60 }
-        };
-
-        // Crop a subregion from an existing canvas (used for FMS top-left reg pass)
-        const cropCanvasRegion = (sourceCanvas, xPct, yPct, wPct, hPct) => {
-            const x = Math.floor(sourceCanvas.width  * xPct);
-            const y = Math.floor(sourceCanvas.height * yPct);
-            const w = Math.floor(sourceCanvas.width  * wPct);
-            const h = Math.floor(sourceCanvas.height * hPct);
-            const out = document.createElement('canvas');
-            out.width  = w;
-            out.height = h;
-            out.getContext('2d').drawImage(sourceCanvas, x, y, w, h, 0, 0, w, h);
-            return out;
-        };
-
-        const cropCanvasFromVideo = (video, box) => {
-            const vw = video.videoWidth;
-            const vh = video.videoHeight;
-            const x = vw * box.xPct;
-            const y = vh * box.yPct;
-            const w = vw * box.wPct;
-            const h = vh * box.hPct;
-            const cropped = document.createElement('canvas');
-            cropped.width = w;
-            cropped.height = h;
-            cropped.getContext('2d').drawImage(video, x, y, w, h, 0, 0, w, h);
-            return cropped;
-        };
-
         // Upscale a canvas — Tesseract accuracy improves sharply once character
         // height exceeds ~30px, so small crops get scaled before OCR.
         const upscaleCanvas = (canvas, factor = 2) => {
@@ -283,6 +251,699 @@
             .replace(/0/g, 'O').replace(/2/g, 'Z').replace(/5/g, 'S')
             .replace(/6/g, 'G').replace(/1/g, 'I').replace(/8/g, 'B');
 
+        // ============================================================
+        // PHOTO READER — import a photo of the Honeywell ACARS FLIGHT TIMES page
+        // (with the registration badge above it) and extract the fields.
+        // Strategy: find the screen → OCR several preprocessed variants →
+        // parse by line → use BLOCK = IN−OUT and FLIGHT = ON−OFF as checksums
+        // to repair misread digits → vote across variants.
+        // ============================================================
+        const PR = (() => {
+            const toMin = (s) => parseInt(s.slice(0, 2), 10) * 60 + parseInt(s.slice(3), 10);
+            const fmt = (m) => { m = ((m % 1440) + 1440) % 1440; return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); };
+            const diff = (a, b) => (((toMin(b) - toMin(a)) % 1440) + 1440) % 1440;
+            const okT = (t) => /^\d\d:\d\d$/.test(t || '') && +t.slice(0, 2) < 24 && +t.slice(3) < 60;
+
+            // Letters often misread inside a time → digit
+            const LETTER2DIGIT = { O: '0', Q: '0', '@': '0', D: '0', I: '1', L: '1', S: '5', B: '8', Z: '2' };
+            const fixDigits = (s) => s.toUpperCase().split('').map(c => LETTER2DIGIT[c] || c).join('');
+            const TIME_RE = /([0-9OQ@DISLBZ]{2})\s*[:;.]\s*([0-9OQ@DISLBZ]{2})/g;
+            const timesIn = (line) => {
+                const out = [];
+                for (const m of line.matchAll(TIME_RE)) {
+                    const t = fixDigits(m[1]) + ':' + fixDigits(m[2]);
+                    if (/^\d\d:\d\d$/.test(t) && +t.slice(3) < 60) out.push(t);
+                }
+                return out;
+            };
+
+            // Typical single-digit confusions on this display font
+            const CONF = { '0': '89628', '8': '03', '9': '0', '6': '05', '2': '07', '1': '7', '7': '12', '5': '6', '3': '8', '4': '9' };
+            // Learned from your corrections: LEARNED[ocrDigit][trueDigit] = times seen
+            let LEARNED = {};
+            const setLearned = (m) => { LEARNED = m || {}; };
+            const cands = (t) => {
+                const out = new Set([t]);
+                for (let i = 0; i < t.length; i++) {
+                    const alts = (CONF[t[i]] || '') + Object.keys(LEARNED[t[i]] || {}).join('');
+                    for (const a of alts) out.add(t.slice(0, i) + a + t.slice(i + 1));
+                }
+                return [...out].filter(x => /^\d\d:\d\d$/.test(x) && +x.slice(3) < 60);
+            };
+            // Cost of believing `orig` was really `cand`: 1 per changed digit, cheaper for swaps you've corrected before
+            const swapCost = (orig, cand) => {
+                if (!orig || orig === cand) return 0;
+                if (orig.length !== cand.length) return 1;
+                let c = 0;
+                for (let i = 0; i < orig.length; i++) if (orig[i] !== cand[i]) {
+                    const seen = (LEARNED[orig[i]] || {})[cand[i]] || 0;
+                    c += 1 - Math.min(0.6, 0.15 * seen);
+                }
+                return c;
+            };
+
+            const parse = (text) => {
+                const r = { reg: '', dep: '', dest: '', out: '', off: '', in: '', on: '', block: '', flight: '', day: '', page: '' };
+                const T = text.toUpperCase();
+                const lines = text.split('\n').filter(l => l.trim());
+                let m = T.match(/([12])\s*\/\s*2/); if (m) r.page = m[1];
+                m = T.match(/C\s*-\s*([A-Z]{4})/); if (m) r.reg = 'C-' + m[1];
+                for (let i = 0; i < lines.length; i++) {
+                    const u = lines[i].toUpperCase().replace(/\s+/g, '');
+                    // Route / day line is directly under the FLT NO/DAY – DEP/DEST header
+                    if (/DEP\/?DEST|FLTNO/.test(u) && i + 1 < lines.length) {
+                        const nxt = lines[i + 1].toUpperCase();
+                        const rm = nxt.match(/([A-Z]{4})\s*\/\s*([A-Z]{4})/);
+                        if (rm) { r.dep = rm[1]; r.dest = rm[2]; }
+                        const dm = nxt.match(/POE\s*[0-9]{1,4}\s*\/\s*(\d{1,2})/) || nxt.match(/POE\s*[0-9]{3,4}\s*[1Il|]\s*(\d{2})\b/) || nxt.match(/[0-9]{3,4}\s*\/\s*(\d{1,2})\b/);
+                        if (dm) r.day = dm[1];
+                    }
+                    if (i + 1 >= lines.length) continue;
+                    const ts = timesIn(lines[i + 1]);
+                    if (/OUT/.test(u) && /OFF/.test(u)) { if (ts[0]) r.out = ts[0]; if (ts[1]) r.off = ts[1]; }
+                    else if (/IN\/?FUEL/.test(u) && /ON/.test(u)) { if (ts[0]) r.in = ts[0]; if (ts[1]) r.on = ts[1]; }
+                    else if (/BLOCK/.test(u)) { if (ts[0]) r.block = ts[0]; if (ts[1]) r.flight = ts[1]; }
+                }
+                if (!r.dep) {
+                    const g = T.match(/\b(C[A-Z]{3}|K[A-Z]{3})\s*\/\s*(C[A-Z]{3}|K[A-Z]{3})\b/);
+                    if (g && !/^(CTR|CURR)/.test(g[1])) { r.dep = g[1]; r.dest = g[2]; }
+                }
+                return r;
+            };
+
+            const consistent = (r) => {
+                if (!['out', 'off', 'in', 'on'].every(k => okT(r[k]))) return 0;
+                // sanity: taxi gaps and flight vs block
+                const g1 = diff(r.out, r.off), g2 = diff(r.on, r.in);
+                if (g1 > 120 || g2 > 120) return 0;
+                if (r.block && okT(r.block) && r.flight && okT(r.flight) && toMin(r.flight) > toMin(r.block)) return 0;
+                let n = 0;
+                if (r.block && okT(r.block) && diff(r.out, r.in) === toMin(r.block)) n++;
+                if (r.flight && okT(r.flight) && diff(r.off, r.on) === toMin(r.flight)) n++;
+                return n;
+            };
+
+            // Try single-digit repairs so that IN−OUT = BLOCK and ON−OFF = FLIGHT.
+            // Returns a new result plus a set of keys that were changed/derived.
+            const repair = (r0) => {
+                const r = { ...r0 };
+                const changed = new Set();
+                const fix = (a, b, c) => {            // want: b − a = c
+                    const A = r[a] ? cands(r[a]) : [''], B = r[b] ? cands(r[b]) : [''], C = r[c] ? cands(r[c]) : [''];
+                    let best = null;
+                    for (const x of A) for (const y of B) for (const z of C) {
+                        if (!(x && y && z)) continue;
+                        if (!okT(x) || !okT(y)) continue;
+                        if (diff(x, y) !== toMin(z)) continue;
+                        if (toMin(z) > 1000) continue;
+                        const cost = swapCost(r[a], x) + swapCost(r[b], y) + swapCost(r[c], z);
+                        if (!best || cost < best.cost) best = { cost, x, y, z };
+                    }
+                    if (best) {
+                        if (best.x !== r[a]) changed.add(a);
+                        if (best.y !== r[b]) changed.add(b);
+                        r[a] = best.x; r[b] = best.y; r[c] = best.z;
+                        return;
+                    }
+                    // derive one missing value from the other two
+                    if (okT(r[a]) && okT(r[b]) && !r[c]) { r[c] = fmt(diff(r[a], r[b])); return; }
+                    if (okT(r[a]) && r[c] && okT(r[c]) && !r[b]) { r[b] = fmt(toMin(r[a]) + toMin(r[c])); changed.add(b); return; }
+                    if (okT(r[b]) && r[c] && okT(r[c]) && !r[a]) { r[a] = fmt(toMin(r[b]) - toMin(r[c])); changed.add(a); return; }
+                };
+                fix('out', 'in', 'block');
+                fix('off', 'on', 'flight');
+                return { r, changed };
+            };
+
+            // Choose the final answer from many OCR attempts.
+            const vote = (attempts) => {
+                const reps = attempts.map(a => repair(a));
+                const keyOf = (x) => ['out', 'off', 'in', 'on'].map(k => x[k]).join('|');
+                const groups = new Map();
+                for (const { r, changed } of reps) {
+                    const c = consistent(r);
+                    const k = keyOf(r) + '#' + c;
+                    const g = groups.get(k) || { r, c, n: 0, changed: new Set() };
+                    g.n++; changed.forEach(x => g.changed.add(x));
+                    groups.set(k, g);
+                }
+                let best = null;
+                for (const g of groups.values()) {
+                    const valid = ['out', 'off', 'in', 'on'].filter(k => okT(g.r[k])).length;
+                    const score = g.c * 100 + valid * 10 + g.n;
+                    if (!best || score > best.score) best = { ...g, score };
+                }
+                const majority = (key, validate) => {
+                    const c = new Map();
+                    for (const { r } of reps) if (r[key] && (!validate || validate(r[key]))) c.set(r[key], (c.get(r[key]) || 0) + 1);
+                    let top = '', n = 0; c.forEach((v, k) => { if (v > n) { n = v; top = k; } });
+                    return top;
+                };
+                const out = best ? { ...best.r } : { out: '', off: '', in: '', on: '', block: '', flight: '' };
+                out.dep = majority('dep'); out.dest = majority('dest');
+                out.reg = majority('reg'); out.day = majority('day'); out.page = majority('page');
+                return { result: out, consistency: best ? best.c : 0, changed: best ? best.changed : new Set(), agree: best ? best.n : 0 };
+            };
+
+            // Registration clean-up: Canadian regs are C-F/G/I + 3 letters.
+            const fixReg = (s) => {
+                s = s.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+                s = s.replace(/0/g, 'O').replace(/2/g, 'Z').replace(/5/g, 'S').replace(/1/g, 'I').replace(/8/g, 'B');
+                const m = s.match(/C-?([A-Z]{4})/);
+                if (!m) return '';
+                let rest = m[1];
+                if (!/[FGI]/.test(rest[0])) rest = rest.replace(/^[ECO6]/, 'G');
+                if (!/^[FGI]/.test(rest)) return '';
+                return 'C-' + rest;
+            };
+            const editDist = (a, b) => {
+                const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+                for (let j = 1; j <= b.length; j++) d[0][j] = j;
+                for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+                    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+                return d[a.length][b.length];
+            };
+            // Snap a noisy reading onto a registration the pilot has flown before
+            const snapReg = (reg, known) => {
+                if (!reg || !known.length) return { reg, exact: !!reg && known.includes(reg) };
+                if (known.includes(reg)) return { reg, exact: true };
+                const near = known.filter(k => editDist(k, reg) === 1);
+                return near.length === 1 ? { reg: near[0], exact: true } : { reg, exact: false };
+            };
+
+            // Which date was the flight? The screen only shows day-of-month.
+            // Use the photo's date and pick the latest date ≤ it with that day.
+            const resolveDate = (dayStr, photoDate) => {
+                const pad = (n) => String(n).padStart(2, '0');
+                const iso = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+                const day = parseInt(dayStr, 10);
+                if (!day || day < 1 || day > 31) return iso(photoDate);
+                for (let back = 0; back < 62; back++) {
+                    const d = new Date(photoDate.getFullYear(), photoDate.getMonth(), photoDate.getDate() - back);
+                    if (d.getDate() === day) return iso(d);
+                }
+                return iso(photoDate);
+            };
+
+            return { toMin, fmt, diff, okT, parse, consistent, repair, vote, fixReg, snapReg, resolveDate, editDist, setLearned, cands };
+        })();
+
+        // ---------- image helpers for the photo reader (all client-side) ----------
+        const grayOf = (data, n) => {
+            const g = new Uint8ClampedArray(n);
+            for (let i = 0, j = 0; j < n; i += 4, j++) g[j] = data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+            return g;
+        };
+        // box mean using an integral image; returns Float32Array of local means
+        const boxMean = (src, w, h, rad) => {
+            const W = w + 1, I = new Float64Array(W * (h + 1));
+            for (let y = 0; y < h; y++) {
+                let row = 0;
+                for (let x = 0; x < w; x++) { row += src[y * w + x]; I[(y + 1) * W + x + 1] = I[y * W + x + 1] + row; }
+            }
+            const out = new Float32Array(w * h);
+            for (let y = 0; y < h; y++) {
+                const y0 = Math.max(0, y - rad), y1 = Math.min(h, y + rad + 1);
+                for (let x = 0; x < w; x++) {
+                    const x0 = Math.max(0, x - rad), x1 = Math.min(w, x + rad + 1);
+                    const s = I[y1 * W + x1] - I[y0 * W + x1] - I[y1 * W + x0] + I[y0 * W + x0];
+                    out[y * w + x] = s / ((x1 - x0) * (y1 - y0));
+                }
+            }
+            return out;
+        };
+        const canvasFromImage = (img, maxSide) => {
+            const iw = img.width || img.naturalWidth, ih = img.height || img.naturalHeight;
+            const s = Math.min(1, maxSide / Math.max(iw, ih));
+            const c = document.createElement('canvas');
+            c.width = Math.round(iw * s); c.height = Math.round(ih * s);
+            c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+            return c;
+        };
+        const subCanvas = (src, x, y, w, h) => {
+            x = Math.max(0, Math.floor(x)); y = Math.max(0, Math.floor(y));
+            w = Math.min(src.width - x, Math.floor(w)); h = Math.min(src.height - y, Math.floor(h));
+            const c = document.createElement('canvas'); c.width = Math.max(1, w); c.height = Math.max(1, h);
+            c.getContext('2d').drawImage(src, x, y, w, h, 0, 0, c.width, c.height);
+            return c;
+        };
+        // Connected components of a binary mask (4-neighbour). Returns bounding boxes + area.
+        const maskComponents = (m, w, h) => {
+            const lab = new Int32Array(w * h), comps = [], stack = [];
+            for (let i = 0; i < m.length; i++) {
+                if (!m[i] || lab[i]) continue;
+                const id = comps.length + 1; let minX = w, minY = h, maxX = 0, maxY = 0, area = 0;
+                stack.push(i); lab[i] = id;
+                while (stack.length) {
+                    const p = stack.pop(); const x = p % w, y = (p / w) | 0; area++;
+                    if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+                    if (x > 0 && m[p - 1] && !lab[p - 1]) { lab[p - 1] = id; stack.push(p - 1); }
+                    if (x < w - 1 && m[p + 1] && !lab[p + 1]) { lab[p + 1] = id; stack.push(p + 1); }
+                    if (y > 0 && m[p - w] && !lab[p - w]) { lab[p - w] = id; stack.push(p - w); }
+                    if (y < h - 1 && m[p + w] && !lab[p + w]) { lab[p + w] = id; stack.push(p + w); }
+                }
+                comps.push({ area, x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 });
+            }
+            return comps;
+        };
+        const closeMask = (m, w, h, rad) => {
+            const dil = boxMean(m, w, h, rad); const a = new Float32Array(m.length);
+            for (let i = 0; i < m.length; i++) a[i] = dil[i] > 0 ? 1 : 0;
+            const ero = boxMean(a, w, h, rad); const out = new Float32Array(m.length);
+            for (let i = 0; i < m.length; i++) out[i] = ero[i] > 0.999 ? 1 : 0;
+            return out;
+        };
+        const smallGray = (srcCanvas, maxSide) => {
+            const s = maxSide / Math.max(srcCanvas.width, srcCanvas.height);
+            const w = Math.round(srcCanvas.width * s), h = Math.round(srcCanvas.height * s);
+            const c = document.createElement('canvas'); c.width = w; c.height = h;
+            const ctx = c.getContext('2d'); ctx.drawImage(srcCanvas, 0, 0, w, h);
+            return { s, w, h, g: grayOf(ctx.getImageData(0, 0, w, h).data, w * h) };
+        };
+        // Candidate screen rectangles, from two complementary detectors:
+        //  A) dark region densely dotted with bright strokes (classic dark screen)
+        //  B) clusters of locally-bright strokes (works when the glass is greyish / glare)
+        const findScreenCandidates = (srcCanvas) => {
+            const { s, w, h, g } = smallGray(srcCanvas, 1000);
+            const n = w * h, out = [];
+            const keep = (comps) => comps.filter(k => k.area >= 3000 && k.w >= k.h * 0.8 && k.w <= k.h * 2.2).sort((a, b) => b.area - a.area).slice(0, 3);
+            // A
+            const bright = new Float32Array(n), dark = new Float32Array(n);
+            for (let i = 0; i < n; i++) { bright[i] = g[i] > 150 ? 1 : 0; dark[i] = g[i] < 45 ? 1 : 0; }
+            const kb = boxMean(bright, w, h, 12), kd = boxMean(dark, w, h, 12);
+            let m = new Float32Array(n);
+            for (let i = 0; i < n; i++) m[i] = (kb[i] > 0.04 && kb[i] < 0.45 && kd[i] > 0.4) ? 1 : 0;
+            keep(maskComponents(closeMask(m, w, h, 15), w, h)).forEach(k => out.push(k));
+            // B
+            const loc = boxMean(g, w, h, 20), st = new Float32Array(n);
+            for (let i = 0; i < n; i++) st[i] = (g[i] - loc[i]) > 60 ? 1 : 0;
+            const d = boxMean(st, w, h, 20); m = new Float32Array(n);
+            for (let i = 0; i < n; i++) m[i] = d[i] > 0.08 ? 1 : 0;
+            keep(maskComponents(closeMask(m, w, h, 25), w, h)).forEach(k => out.push(k));
+            const pad = 10;
+            return out.map(k => ({ x: Math.max(0, (k.x - pad) / s), y: Math.max(0, (k.y - pad) / s), w: (k.w + 2 * pad) / s, h: (k.h + 2 * pad) / s }));
+        };
+        // The registration badge: a black rounded rectangle with big white letters.
+        const fillHoles = (m, w, h) => {
+            const inv = new Float32Array(m.length);
+            for (let i = 0; i < m.length; i++) inv[i] = m[i] ? 0 : 1;
+            const out = Float32Array.from(m);
+            // flood-fill background from every border pixel; whatever is left is an enclosed hole
+            const seen = new Uint8Array(m.length), stack = [];
+            const push = (p) => { if (inv[p] && !seen[p]) { seen[p] = 1; stack.push(p); } };
+            for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+            for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+            while (stack.length) {
+                const p = stack.pop(), x = p % w, y = (p / w) | 0;
+                if (x > 0) push(p - 1); if (x < w - 1) push(p + 1); if (y > 0) push(p - w); if (y < h - 1) push(p + w);
+            }
+            for (let i = 0; i < m.length; i++) if (!m[i] && !seen[i]) out[i] = 1;
+            return out;
+        };
+        const findBadges = (regionCanvas) => {
+            const { s, w, h, g } = smallGray(regionCanvas, 800);
+            const n = w * h;
+            const found = [];
+            for (const thr of [75, 105, 135]) {          // badge may be lit differently per photo
+                const m = new Float32Array(n);
+                for (let i = 0; i < n; i++) m[i] = g[i] < thr ? 1 : 0;
+                const solid = fillHoles(closeMask(m, w, h, 3), w, h);
+                maskComponents(solid, w, h)
+                    .filter(k => k.w >= k.h * 1.8 && k.w <= k.h * 6 && k.w > w * 0.10 && k.w < w * 0.7 && k.area > 0.6 * k.w * k.h)
+                    .sort((a, b) => b.area - a.area).slice(0, 4)
+                    .forEach(k => {
+                        const b = { x: k.x / s, y: k.y / s, w: k.w / s, h: k.h / s };
+                        if (!found.some(f => Math.abs(f.x - b.x) < b.w * 0.3 && Math.abs(f.y - b.y) < b.h * 0.3)) found.push(b);
+                    });
+            }
+            return found.slice(0, 8);
+        };
+
+        // Preprocessing variants → dark text on white, ~1800px wide, white border
+        const scaleGray = (canvas, targetW) => {
+            const f = targetW / canvas.width;
+            const c = document.createElement('canvas');
+            c.width = Math.round(canvas.width * f); c.height = Math.round(canvas.height * f);
+            const ctx = c.getContext('2d'); ctx.imageSmoothingQuality = 'high'; ctx.drawImage(canvas, 0, 0, c.width, c.height);
+            const d = ctx.getImageData(0, 0, c.width, c.height);
+            return { w: c.width, h: c.height, g: grayOf(d.data, c.width * c.height) };
+        };
+        const grayToCanvas = (g, w, h, pad = 30) => {
+            const c = document.createElement('canvas'); c.width = w + 2 * pad; c.height = h + 2 * pad;
+            const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+            const id = ctx.createImageData(w, h);
+            for (let i = 0; i < w * h; i++) { id.data[i * 4] = id.data[i * 4 + 1] = id.data[i * 4 + 2] = g[i]; id.data[i * 4 + 3] = 255; }
+            ctx.putImageData(id, pad, pad);
+            return c;
+        };
+        const makeVariants = (canvas, width = 1400) => {
+            const { w, h, g } = scaleGray(canvas, width);
+            const n = w * h;
+            // 1) Otsu on lightly-blurred gray, text → black
+            const blur = boxMean(g, w, h, 1);
+            const hist = new Uint32Array(256); let mx = 0;
+            for (let i = 0; i < n; i++) { const v = Math.round(blur[i]); hist[v]++; if (v > mx) mx = v; }
+            const th = otsuThreshold(hist, n);
+            let bright = 0; for (let i = 0; i < n; i++) if (blur[i] > th) bright++;
+            const lightText = bright < n / 2;       // minority class is the text
+            const otsu = new Uint8ClampedArray(n);
+            for (let i = 0; i < n; i++) { const above = blur[i] > th; otsu[i] = (lightText ? above : !above) ? 0 : 255; }
+            // 2) Local-contrast threshold (copes with glare/vignette), text → black
+            const mean = boxMean(blur, w, h, 25);
+            const adapt = new Uint8ClampedArray(n);
+            for (let i = 0; i < n; i++) adapt[i] = blur[i] > mean[i] + 15 ? 0 : 255;
+            // 3) Plain inverted gray (keeps anti-aliasing)
+            const inv = new Uint8ClampedArray(n);
+            for (let i = 0; i < n; i++) inv[i] = 255 - Math.min(255, blur[i] * (255 / Math.max(1, mx)));
+            return [otsu, adapt, inv].map(a => grayToCanvas(a, w, h));
+        };
+
+        // Fast photo read.
+        // Pass 1 (blocking): locate screen → ONE OCR → checksum-verify → return times immediately.
+        // Pass 2 (background): registration badge, delivered later through onReg(reg).
+        // manualRect = {x,y,w,h} as fractions of the photo, when the user marked the screen.
+        const readAcarsPhoto = async (file, knownRegs, onProgress, manualRect, onReg) => {
+            const say = (t) => { if (onProgress) onProgress(t); };
+            const T0 = performance.now(); const lap = (k) => { if (window.__timing) window.__timing.push([k, Math.round(performance.now() - T0)]); };
+            const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => createImageBitmap(file)).catch(() => new Promise((res, rej) => {
+                const img = new Image(); img.onload = () => res(img); img.onerror = () => rej(new Error('Could not open this image')); img.src = URL.createObjectURL(file);
+            }));
+            const full = canvasFromImage(bmp, 1600);
+            lap('decode');
+            const worker = await getOcrWorker();
+            lap('worker');
+            const run = async (canvas, psm, whitelist = '') => {
+                await worker.setParameters({ tessedit_pageseg_mode: String(psm), tessedit_char_whitelist: whitelist, preserve_interword_spaces: '1' });
+                const r = await worker.recognize(canvas);
+                return r.data.text || '';
+            };
+
+            // ---- targets to try, best first ----
+            let screen = null;
+            const targets = [];
+            if (manualRect) {
+                screen = { x: manualRect.x * full.width, y: manualRect.y * full.height, w: manualRect.w * full.width, h: manualRect.h * full.height };
+                targets.push(screen);
+            } else {
+                say('Finding screen…');
+                const cands = findScreenCandidates(full);
+                lap('locate');
+                cands.slice(0, 3).forEach(c => targets.push(c));
+            }
+
+            // ---- pass 1: one OCR per target, stop at first checksum-verified read ----
+            const attempts = [];
+            let verdict = null, bestTarget = null, bestValid = -1;
+            const raws = [];
+            const consider = async (canvas, psm) => {
+                const txt = await run(canvas, psm);
+                raws.push(txt);
+                const parsed = PR.parse(txt);
+                attempts.push(parsed);
+                verdict = PR.vote(attempts);
+                return verdict.consistency === 2;
+            };
+            say('Reading times…');
+            let done = false;
+            for (const t of targets) {
+                const sub = subCanvas(full, t.x, t.y, t.w, t.h);
+                if (await consider(makeVariants(sub, 1000)[0], 6)) { screen = t; done = true; break; }
+                lap('try');
+                const valid = ['out', 'off', 'in', 'on'].filter(k => PPR_ok(attempts[attempts.length - 1][k])).length;
+                if (valid > bestValid) { bestValid = valid; bestTarget = t; }
+            }
+            if (!done && bestTarget && bestValid > 0) {            // retry the most promising crop with other preprocessing
+                screen = bestTarget;
+                const sub = subCanvas(full, bestTarget.x, bestTarget.y, bestTarget.w, bestTarget.h);
+                const vs = makeVariants(sub, 1400);
+                for (const [vi, psm] of [[1, 6], [0, 6], [2, 6], [0, 4]]) {
+                    say('Re-checking…');
+                    if (await consider(vs[vi], psm)) break;
+                }
+            }
+            // Last resort for photos where the screen wasn't found: read the whole picture
+            if (!manualRect && (!verdict || verdict.consistency < 2)) {
+                say('Trying whole photo…');
+                for (const psm of [6, 4]) {
+                    if (await consider(makeVariants(full, 1600)[0], psm)) break;
+                }
+            }
+            // Airports sometimes drop out of the first read — try other preprocessing (times are already verified)
+            if (screen && verdict && !verdict.result.dep) {
+                const sub = subCanvas(full, screen.x, screen.y, screen.w, screen.h);
+                const vs = makeVariants(sub, 1000);
+                for (const vi of [1, 2]) {
+                    const txt = await run(vs[vi], 6); raws.push(txt);
+                    attempts.push(PR.parse(txt));
+                    verdict = PR.vote(attempts);
+                    if (verdict.result.dep) break;
+                }
+            }
+            lap('times');
+
+            const res = verdict ? verdict.result : {};
+            const result = {
+                registration: '', regKnown: false, tailNumber: '',
+                from: res.dep || '', to: res.dest || '',
+                out: res.out || '', off: res.off || '', on: res.on || '', in: res.in || '',
+                block: res.block || '', flight: res.flight || '',
+                day: res.day || '', page: res.page || '',
+                verified: verdict ? verdict.consistency : 0,
+                changed: verdict ? [...verdict.changed] : [],
+                screenFound: !!screen,
+                raw: raws.join('\n-----\n').slice(0, 4000)
+            };
+
+            // ---- pass 2: registration, in the background (does not block the review screen) ----
+            const regJob = (async () => {
+                const regVotes = new Map();
+                const addVote = (txt, wgt) => {
+                    const cleaned = txt.toUpperCase().replace(/[\s]/g, '').replace(/[–—_~=]/g, '-');
+                    if (!/^C-?[A-Z]{4}$/.test(cleaned)) return;
+                    const m = PR.fixReg(cleaned);
+                    if (m) regVotes.set(m, (regVotes.get(m) || 0) + wgt);
+                };
+                const regions = [];
+                if (screen) {
+                    regions.push(subCanvas(full, Math.max(0, screen.x - screen.w * 1.0), Math.max(0, screen.y - screen.h * 1.0), screen.w * 2.0, screen.h * 1.0));
+                    regions.push(subCanvas(full, 0, Math.max(0, screen.y - screen.h * 1.2), full.width, Math.min(screen.y, screen.h * 1.2) + screen.h * 0.05));
+                } else regions.push(subCanvas(full, 0, 0, full.width, full.height * 0.6));
+                for (const rc of regions) {
+                    for (const b of findBadges(rc)) {
+                        const badge = subCanvas(rc, b.x + b.w * 0.04, b.y + b.h * 0.05, b.w * 0.92, b.h * 0.68);
+                        addVote(await run(makeVariants(badge, 600)[0], 7, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ-'), 2);
+                        if (regVotes.size) break;
+                    }
+                    if (regVotes.size) break;
+                }
+                if (!regVotes.size) {            // looser sparse-text read of the areas above the screen
+                    const loose = new Map();
+                    for (const rc of regions.slice(0, 2)) {
+                        for (const vc of makeVariants(rc, 1400).slice(0, 2)) {
+                            const txt = (await run(vc, 11)).toUpperCase();
+                            for (const m of txt.matchAll(/C\s*[-–—]\s*([A-Z0-9]{4})/g)) {
+                                const fixed = PR.fixReg('C-' + m[1]);
+                                if (fixed) loose.set(fixed, (loose.get(fixed) || 0) + 1);
+                            }
+                        }
+                    }
+                    loose.forEach((v, k) => { if (v >= 2 || PR.snapReg(k, knownRegs).exact) regVotes.set(k, v); });
+                }
+                let reg = '', top = 0;
+                regVotes.forEach((v, k) => { if (v > top) { top = v; reg = k; } });
+                lap('reg');
+                const snapped = PR.snapReg(reg, knownRegs);
+                return snapped;
+            })();
+            if (onReg) regJob.then(r => { if (r && r.reg) onReg(r); }).catch(() => {});
+            result.regPromise = regJob;
+            return result;
+        };
+        const PPR_ok = (t) => PR.okT(t);
+
+        // ============================================================
+        // OCR CORRECTION LOG + LEARNING
+        // Every photo read is logged: what OCR produced, what the review
+        // screen showed, and what you finally saved. Corrections feed back:
+        //   • field fixes  — e.g. OCR "CHYR" was saved as "CYVR" → apply next time
+        //   • digit swaps  — e.g. an "8" you corrected to "0" makes that repair cheaper
+        // ============================================================
+        const OCR_FIELDS = ['date', 'registration', 'from', 'to', 'out', 'off', 'on', 'in'];
+        const OCR_LOG_KEY = 'pilotLogOcrLog';
+        const OCR_LOG_MAX = 400;
+        const loadOcrLog = () => { try { return JSON.parse(localStorage.getItem(OCR_LOG_KEY) || '[]'); } catch (e) { return []; } };
+        const pickFields = (o) => { const r = {}; OCR_FIELDS.forEach(k => { r[k] = ((o && o[k]) || '').toString().trim().toUpperCase(); }); return r; };
+
+        const buildOcrModel = (log) => {
+            const conf = {};                                   // conf[ocrDigit][trueDigit] = count
+            const tally = { from: {}, to: {}, registration: {} };   // tally[field][ocrValue][finalValue] = count
+            for (const e of log) {
+                if (!e.final || !e.ocr) continue;
+                for (const k of ['out', 'off', 'on', 'in']) {
+                    const a = e.ocr[k], b = e.final[k];
+                    if (!/^\d\d:\d\d$/.test(a || '') || !/^\d\d:\d\d$/.test(b || '') || a === b) continue;
+                    const diffs = [...a].map((c, i) => [c, b[i]]).filter(([c, d]) => c !== d);
+                    if (diffs.length > 2) continue;           // a different time, not a misread
+                    for (const [c, d] of diffs) { conf[c] = conf[c] || {}; conf[c][d] = (conf[c][d] || 0) + 1; }
+                }
+                for (const k of ['from', 'to', 'registration']) {
+                    const a = e.ocr[k], b = e.final[k];
+                    if (!a || !b || a === b) continue;
+                    if (PR.editDist(a, b) > 2) continue;      // not a misread of the same thing
+                    tally[k][a] = tally[k][a] || {};
+                    tally[k][a][b] = (tally[k][a][b] || 0) + 1;
+                }
+            }
+            const map = { from: {}, to: {}, registration: {} };
+            for (const k of Object.keys(tally)) for (const a of Object.keys(tally[k])) {
+                let best = '', n = 0; Object.entries(tally[k][a]).forEach(([b, c]) => { if (c > n) { n = c; best = b; } });
+                map[k][a] = best;
+            }
+            // an airport misread can show up in either column
+            const airports = { ...map.from, ...map.to };
+            return { conf, map, airports };
+        };
+
+        const ocrStats = (log, n = 50) => {
+            const recent = log.filter(e => e.final).slice(-n);
+            const pct = (fields, src) => {
+                let ok = 0, tot = 0;
+                for (const e of recent) for (const k of fields) {
+                    if (!e.final[k]) continue;
+                    tot++; if ((e[src] || {})[k] === e.final[k]) ok++;
+                }
+                return tot ? Math.round(100 * ok / tot) : null;
+            };
+            return {
+                reads: recent.length,
+                times: pct(['out', 'off', 'on', 'in'], 'shown'),
+                airports: pct(['from', 'to'], 'shown'),
+                registration: pct(['registration'], 'shown'),
+                date: pct(['date'], 'shown'),
+                rawTimes: pct(['out', 'off', 'on', 'in'], 'ocr'),
+                rawAirports: pct(['from', 'to'], 'ocr')
+            };
+        };
+
+        // ============================================================
+        // ROSTER (NAVBLUE / Raido iCalendar feed)
+        // ============================================================
+        const ROSTER_KEY = 'pilotLogRoster';
+        // IATA → ICAO for airports that don't follow the Y→C (Canada) / K (USA) pattern
+        const IATA_ICAO = {
+            CUN: 'MMUN', PVR: 'MMPR', SJD: 'MMSD', CZM: 'MMCZ', ZIH: 'MMZH', MEX: 'MMMX', GDL: 'MMGL', MZT: 'MMMZ', HUX: 'MMBT',
+            MBJ: 'MKJS', KIN: 'MKJP', NAS: 'MYNN', PUJ: 'MDPC', POP: 'MDPP', SDQ: 'MDSD', SJU: 'TJSJ', HOG: 'MUHG', VRA: 'MUVR',
+            SNU: 'MUSC', CCC: 'MUCC', HAV: 'MUHA', LIR: 'MRLB', SJO: 'MROC', SXM: 'TNCM', AUA: 'TNCA', CUR: 'TNCC', BGI: 'TBPB',
+            UVF: 'TLPL', ANU: 'TAPA', BDA: 'TXKF', PLS: 'MBPV', GCM: 'MWCR', BZE: 'MZBZ', RTB: 'MHRO', SAL: 'MSLP', GUA: 'MGGT',
+            HNL: 'PHNL', OGG: 'PHOG', KOA: 'PHKO', LIH: 'PHLI', ITO: 'PHTO', ANC: 'PANC', FAI: 'PAFA', JNU: 'PAJN',
+            SPM: 'LFVP', KEF: 'BIKF'
+        };
+        const toIcao = (code) => {
+            code = (code || '').toUpperCase();
+            if (code.length === 4) return code;
+            if (code.length !== 3) return code;
+            if (IATA_ICAO[code]) return IATA_ICAO[code];
+            if (code[0] === 'Y') return 'C' + code;      // Canadian airports
+            return 'K' + code;                            // contiguous USA
+        };
+
+        const icsUnfold = (text) => text.replace(/\r\n/g, '\n').replace(/\n[ \t]/g, '');
+        const icsUnescape = (s) => (s || '').replace(/\\n/gi, '\n').replace(/\\([,;\\])/g, '$1');
+        // DTSTART value → Date (UTC). Handles ...Z, floating local and TZID (treated as local device time).
+        const icsDate = (prop) => {
+            if (!prop) return null;
+            const v = prop.value;
+            let m = v.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/);
+            if (!m) return null;
+            const [, Y, Mo, D, h = '00', mi = '00', s = '00', z] = m;
+            if (!prop.params.includes('VALUE=DATE') && z) return new Date(Date.UTC(+Y, +Mo - 1, +D, +h, +mi, +s));
+            return new Date(+Y, +Mo - 1, +D, +h, +mi, +s);
+        };
+        const parseIcs = (raw) => {
+            const text = icsUnfold(raw);
+            const events = [];
+            const blocks = text.split(/BEGIN:VEVENT/).slice(1).map(b => b.split(/END:VEVENT/)[0]);
+            for (const b of blocks) {
+                const ev = {};
+                for (const line of b.split('\n')) {
+                    const m = line.match(/^([A-Z-]+)((?:;[^:]*)?):(.*)$/);
+                    if (!m) continue;
+                    ev[m[1]] = { params: m[2] || '', value: m[3].trim() };
+                }
+                events.push(ev);
+            }
+            const legs = [], other = [];
+            const pad = (n) => String(n).padStart(2, '0');
+            for (const ev of events) {
+                const summary = icsUnescape(ev.SUMMARY && ev.SUMMARY.value);
+                const desc = icsUnescape(ev.DESCRIPTION && ev.DESCRIPTION.value);
+                const loc = icsUnescape(ev.LOCATION && ev.LOCATION.value);
+                const start = icsDate(ev.DTSTART), end = icsDate(ev.DTEND);
+                const hay = [summary, loc, desc].join(' \n ');
+                // airport pair: YVR-YYZ, YVR - YYZ, CYVR/CYYZ, YVR→YYZ, YVR to YYZ
+                const ap = hay.match(/\b([A-Z]{3,4})\s*(?:-|–|—|>|→|\/|\bto\b)\s*([A-Z]{3,4})\b/);
+                const bad = /^(UTC|LCL|LT|REP|RPT|DUT|OFF|HTL|SBY|RES)$/;
+                if (!ap || bad.test(ap[1]) || bad.test(ap[2]) || !start) {
+                    other.push({ summary: summary || '(no summary)', start: start ? start.toISOString() : '' });
+                    continue;
+                }
+                const fn = hay.match(/\b(?:PD|POE)\s?-?(\d{1,4})\b/) || summary.match(/\b(\d{2,4})\b/);
+                const deadhead = /\b(DH|DHD|DEADHEAD|POSITIONING|PAX)\b/i.test(hay);
+                legs.push({
+                    uid: (ev.UID && ev.UID.value) || (summary + start.toISOString()),
+                    dateUTC: start.getUTCFullYear() + '-' + pad(start.getUTCMonth() + 1) + '-' + pad(start.getUTCDate()),
+                    dateLocal: start.getFullYear() + '-' + pad(start.getMonth() + 1) + '-' + pad(start.getDate()),
+                    std: pad(start.getUTCHours()) + ':' + pad(start.getUTCMinutes()),
+                    sta: end ? pad(end.getUTCHours()) + ':' + pad(end.getUTCMinutes()) : '',
+                    startISO: start.toISOString(),
+                    from: toIcao(ap[1]), to: toIcao(ap[2]),
+                    flightNo: fn ? 'POE' + fn[1] : '',
+                    deadhead, summary
+                });
+            }
+            legs.sort((a, b) => a.startISO.localeCompare(b.startISO));
+            return { legs, other, events: events.length };
+        };
+
+        const normalizeRosterUrl = (u) => (u || '').trim().replace(/^webcals?:\/\//i, 'https://');
+        const fetchRosterText = async (url, proxy) => {
+            const target = normalizeRosterUrl(url);
+            const tries = [];
+            tries.push({ how: 'direct', u: target });
+            if (proxy) tries.push({ how: 'proxy', u: proxy.trim().replace(/\/?$/, '') + '/?url=' + encodeURIComponent(target) });
+            let lastErr = null;
+            for (const t of tries) {
+                try {
+                    const r = await fetch(t.u, { cache: 'no-store' });
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    const text = await r.text();
+                    if (!/BEGIN:VCALENDAR/.test(text)) throw new Error('response is not a calendar');
+                    return { text, how: t.how };
+                } catch (e) { lastErr = e; }
+            }
+            throw new Error((lastErr && lastErr.message) || 'fetch failed');
+        };
+
+        // Find the rostered leg a photo belongs to.
+        const matchRosterLeg = (legs, res, useLocal) => {
+            if (!legs || !legs.length) return null;
+            const dayMs = 86400000;
+            const base = res.date ? new Date(res.date + 'T12:00:00Z').getTime() : Date.now();
+            const near = legs.filter(l => !l.deadhead && Math.abs(new Date((useLocal ? l.dateLocal : l.dateUTC) + 'T12:00:00Z').getTime() - base) <= 1.5 * dayMs);
+            if (!near.length) return null;
+            const exact = near.filter(l => l.from === res.from && l.to === res.to);
+            if (exact.length === 1) return { leg: exact[0], why: 'route' };
+            if (res.out && /^\d\d:\d\d$/.test(res.out)) {
+                let best = null;
+                for (const l of (exact.length ? exact : near)) {
+                    const d = Math.abs(((PR.toMin(res.out) - PR.toMin(l.std)) % 1440 + 2160) % 1440 - 720);
+                    if (d <= 120 && (!best || d < best.d)) best = { leg: l, d };
+                }
+                if (best) return { leg: best.leg, why: 'time' };
+            }
+            return exact.length ? { leg: exact[0], why: 'route' } : null;
+        };
+
         const Plane = () => (<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg>);
         const Save = () => (<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>);
         const Download = () => (<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>);
@@ -299,6 +960,19 @@
             });
             const [showSettings, setShowSettings] = useState(false);
             const [useLocalTime, setUseLocalTime] = useState(false);
+            const [lastBackup, setLastBackup] = useState(null);   // { ts, count }
+            const [backupMsg, setBackupMsg] = useState('');
+            const restoreInputRef = useRef(null);
+            const [restoreStage, setRestoreStage] = useState(null);
+            const [ocrLog, setOcrLog] = useState(() => loadOcrLog());
+            const [pendingOcrId, setPendingOcrId] = useState(null);
+            const [roster, setRoster] = useState(() => { try { return JSON.parse(localStorage.getItem(ROSTER_KEY) || 'null'); } catch (e) { return null; } });
+            const [rosterUrl, setRosterUrl] = useState(() => localStorage.getItem('pilotLogRosterUrl') || '');
+            const [rosterProxy, setRosterProxy] = useState(() => localStorage.getItem('pilotLogRosterProxy') || '');
+            const [rosterMsg, setRosterMsg] = useState('');
+            const [rosterBusy, setRosterBusy] = useState(false);
+            const [showRosterDebug, setShowRosterDebug] = useState(false);
+            const rosterFileRef = useRef(null);
             const [showAutocomplete, setShowAutocomplete] = useState(false);
             const [showTailAutocomplete, setShowTailAutocomplete] = useState(false);
             const [showRegAutocomplete, setShowRegAutocomplete] = useState(false);
@@ -310,14 +984,14 @@
             const regAutocompleteRef = useRef(null);
 
             // --- Photo capture state ---
-            const [captureStep, setCaptureStep] = useState(null); // null | 'registration' | 'fms' | 'processing' | 'tailEntry' | 'review'
-            const [captureStream, setCaptureStream] = useState(null);
-            const [capturedRegCanvas, setCapturedRegCanvas] = useState(null);
-            const [capturedFmsCanvas, setCapturedFmsCanvas] = useState(null);
+            const [captureStep, setCaptureStep] = useState(null); // null | 'processing' | 'review' | 'manual'
+            const [photoFile, setPhotoFile] = useState(null);
+            const [photoPreview, setPhotoPreview] = useState('');
+            const [captureProgress, setCaptureProgress] = useState('');
+            const [manualPts, setManualPts] = useState([]);
             const [ocrResult, setOcrResult] = useState(null);
-            const [tailEntryValue, setTailEntryValue] = useState('');
             const [captureError, setCaptureError] = useState('');
-            const videoRef = useRef(null);
+            const fileInputRef = useRef(null);
 
             useEffect(() => {
                 const saved = localStorage.getItem('pilotLogFlights');
@@ -347,13 +1021,6 @@
                 document.addEventListener('mousedown', handleClickOutside);
                 return () => document.removeEventListener('mousedown', handleClickOutside);
             }, []);
-
-            // Attach the live camera stream to the video element whenever it's visible
-            useEffect(() => {
-                if (captureStream && videoRef.current) {
-                    videoRef.current.srcObject = captureStream;
-                }
-            }, [captureStream, captureStep]);
 
             const calculateTimeDiff = (start, end) => {
                 if (!start || !end) return '';
@@ -610,6 +1277,7 @@
 
                 const updatedFlights = flights.map(f => f.id === editingFlight ? {...currentFlight, id: editingFlight} : f);
                 setFlights(updatedFlights);
+                finishOcrLog(currentFlight);
                 setCurrentFlight({ date: new Date().toISOString().split('T')[0], aircraft: '', aircraftInfo: null, tailNumber: '', registration: '', from: '', to: '', out: '', off: '', on: '', in: '', flightTime: '', airTime: '', totalTime: '', pic: '', sic: '', simPIC: '', simSIC: '', night: '', day: '', instrument: '', dayTakeoffs: 0, nightTakeoffs: 0, dayLandings: 0, nightLandings: 0, approaches: 0, crewMember: '', role: 'First Officer', remarks: '' });
                 setEditingFlight(null);
                 alert('Flight updated!');
@@ -643,6 +1311,7 @@
                 }
 
                 setFlights([{ ...currentFlight, id: Date.now(), timeZone: useLocalTime ? 'Local' : 'UTC' }, ...flights]);
+                finishOcrLog(currentFlight);
                 setCurrentFlight({ date: new Date().toISOString().split('T')[0], aircraft: '', aircraftInfo: null, tailNumber: '', registration: '', from: '', to: '', out: '', off: '', on: '', in: '', flightTime: '', airTime: '', totalTime: '', pic: '', sic: '', simPIC: '', simSIC: '', night: '', day: '', instrument: '', dayTakeoffs: 0, nightTakeoffs: 0, dayLandings: 0, nightLandings: 0, approaches: 0, crewMember: '', role: 'First Officer', remarks: '' });
                 alert('Flight logged!');
             };
@@ -651,296 +1320,126 @@
             // PHOTO CAPTURE / OCR PIPELINE
             // ============================================================
 
-            const startCapture = async () => {
+            // Import flow: pick (or take) a photo with the native camera, then read it.
+            const startCapture = () => {
                 setCaptureError('');
-                // Warm the OCR engine in the background while the user frames
-                // photos — by shutter time it's initialized and ready.
-                getOcrWorker();
-                try {
-                    const s = await navigator.mediaDevices.getUserMedia({
-                        video: { facingMode: 'environment', width: { ideal: 3840 }, height: { ideal: 2160 } }
-                    });
-                    setCaptureStream(s);
-                    setCaptureStep('registration');
-                } catch (err) {
-                    setCaptureError('Could not access camera: ' + err.message);
-                }
+                getOcrWorker();   // warm up the OCR engine while the picker is open
+                if (fileInputRef.current) fileInputRef.current.click();
             };
 
-            const stopStream = () => {
-                if (captureStream) {
-                    captureStream.getTracks().forEach(t => t.stop());
+            const handlePhotoPicked = async (e) => {
+                const f = e.target.files && e.target.files[0];
+                e.target.value = '';
+                if (f) await processPhoto(f, null);
+            };
+
+            const processPhoto = async (file, rect) => {
+                setPhotoFile(file);
+                setCaptureStep('processing');
+                setCaptureError('');
+                setCaptureProgress('Opening photo…');
+                setPhotoPreview(prev => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(file); });
+                try {
+                    const known = aircraftRegistry.map(a => (a.registration || '').toUpperCase());
+                    const t0 = performance.now();
+                    const res = await readAcarsPhoto(file, known, setCaptureProgress, rect, (r) => {
+                        // registration arrives after the review screen is already up — fill it in unless the user typed one
+                        setOcrResult(prev => {
+                            if (!prev || prev.registration) return prev;
+                            const fixed = buildOcrModel(ocrLog).map.registration[r.reg] || r.reg;
+                            const hit = aircraftRegistry.find(a => (a.registration || '').toUpperCase() === fixed);
+                            return { ...prev, registration: fixed, tailNumber: hit ? hit.tailNumber : prev.tailNumber, _ocr: { ...(prev._ocr || {}), registration: r.reg }, _shown: { ...(prev._shown || {}), registration: fixed } };
+                        });
+                    });
+                    res.readMs = Math.round(performance.now() - t0);
+                    res.from = res.from || ''; res.to = res.to || '';
+                    res.date = PR.resolveDate(res.day, new Date(file.lastModified || Date.now()));
+                    // snapshot of what OCR itself produced (for the correction log)
+                    res._ocr = pickFields(res);
+                    res.notes = [];
+                    const chg = new Set(res.changed || []);
+                    // 1) fixes learned from your past corrections
+                    const model = buildOcrModel(ocrLog);
+                    for (const k of ['from', 'to']) {
+                        const fix = model.airports[res[k]];
+                        if (fix && fix !== res[k]) { res[k] = fix; chg.add(k); res.notes.push(k.toUpperCase() + ' corrected from your past edits'); }
+                    }
+                    // 2) snap airports onto ones you've actually flown / are rostered to
+                    const knownAp = new Set();
+                    flights.forEach(f => { if (f.from) knownAp.add(f.from.toUpperCase()); if (f.to) knownAp.add(f.to.toUpperCase()); });
+                    (roster && roster.legs || []).forEach(l => { knownAp.add(l.from); knownAp.add(l.to); });
+                    for (const k of ['from', 'to']) {
+                        if (!res[k] || knownAp.has(res[k]) || !knownAp.size) continue;
+                        const near = [...knownAp].filter(a => PR.editDist(a, res[k]) === 1);
+                        if (near.length === 1) { res[k] = near[0]; chg.add(k); }
+                    }
+                    // 3) cross-check against the roster: fixes date and airports
+                    const m = matchRosterLeg(roster && roster.legs, res, useLocalTime);
+                    if (m) {
+                        const l = m.leg;
+                        if (res.from !== l.from) { res.from = l.from; chg.add('from'); }
+                        if (res.to !== l.to) { res.to = l.to; chg.add('to'); }
+                        const d = useLocalTime ? l.dateLocal : l.dateUTC;
+                        if (res.date !== d) { res.date = d; chg.add('date'); }
+                        res.flightNo = l.flightNo;
+                        res.rosterLeg = l.flightNo + ' ' + l.from + '→' + l.to + ' sched ' + l.std + 'Z';
+                    }
+                    res.changed = [...chg];
+                    res._shown = pickFields(res);
+                    if (res.verified < 2) setCaptureError(res.screenFound || rect ? 'Times could not be fully verified — check each one against the screen.' : 'Could not find the ACARS screen automatically.');
+                    setOcrResult(res);
+                                        setCaptureStep('review');
+                } catch (err) {
+                    setCaptureError('Could not read photo: ' + err.message);
+                    setOcrResult({ registration: '', tailNumber: '', from: '', to: '', out: '', off: '', on: '', in: '', date: '', verified: 0, changed: [] });
+                    setCaptureStep('review');
                 }
-                setCaptureStream(null);
             };
 
             const cancelCapture = () => {
-                stopStream();
                 setCaptureStep(null);
-                setCapturedRegCanvas(null);
-                setCapturedFmsCanvas(null);
+                setPhotoFile(null);
+                setPhotoPreview(prev => { if (prev) URL.revokeObjectURL(prev); return ''; });
+                setManualPts([]);
                 setOcrResult(null);
-                setTailEntryValue('');
                 setCaptureError('');
             };
 
-            const handleShutter = async () => {
-                if (!videoRef.current) return;
-
-                // Store RAW crops — all preprocessing happens in the pipeline,
-                // which tries multiple variants (inverted / normal / thresholds)
-                // and keeps the first that yields a valid read. A single
-                // destructive pass at capture time left no fallback when the
-                // chosen variant failed.
-                if (captureStep === 'registration') {
-                    const cropped = cropCanvasFromVideo(videoRef.current, GUIDE_BOXES.registration);
-                    setCapturedRegCanvas(cropped);
-                    setCaptureStep('fms');
-                    return;
-                }
-
-                if (captureStep === 'fms') {
-                    const cropped = cropCanvasFromVideo(videoRef.current, GUIDE_BOXES.fms);
-                    setCapturedFmsCanvas(cropped);
-                    stopStream();
-                    setCaptureStep('processing');
-                    await runOcrPipeline(capturedRegCanvas, cropped);
-                    return;
-                }
+            const handleManualTap = (e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                const p = { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) };
+                setManualPts(prev => prev.length >= 2 ? [p] : [...prev, p]);
             };
 
-            const runOcrPipeline = async (regCanvas, fmsCanvas) => {
-                try {
-                    const worker = await getOcrWorker();
-
-                    // ── FMS pass first (default page-segmentation params) ──
-                    // Upscale 2x if the crop is small, Otsu-binarize, recognize.
-                    let fmsInput = fmsCanvas.width < 1400 ? upscaleCanvas(fmsCanvas, 2) : fmsCanvas;
-                    fmsInput = makeOcrVariant(fmsInput, false);
-                    await worker.setParameters({
-                        tessedit_pageseg_mode: '3',
-                        tessedit_char_whitelist: ''
-                    });
-                    const fmsOcr = await worker.recognize(fmsInput);
-                    const fmsText = fmsOcr.data.text || '';
-
-                    // ── Registration: multi-variant, stop at first valid match ──
-                    // Variant order (most likely to succeed first):
-                    //   1. dedicated reg crop, inverted  (white-on-black badge)
-                    //   2. dedicated reg crop, normal
-                    //   3. FMS top-left corner, inverted (badge visible there too)
-                    //   4. FMS top-left corner, normal
-                    // Each is upscaled, recognized in single-line mode with an
-                    // alpha+dash whitelist. Digit misreads (2→Z, 0→O...) are
-                    // mapped back before pattern matching.
-                    const REG_PAT = /[A-Z]-[A-Z]{4}/;
-                    const fmsTopLeft = cropCanvasRegion(fmsCanvas, 0, 0, 0.45, 0.18);
-
-                    const regSources = [
-                        { canvas: regCanvas,  invert: true  },
-                        { canvas: regCanvas,  invert: false },
-                        { canvas: fmsTopLeft, invert: true  },
-                        { canvas: fmsTopLeft, invert: false }
-                    ];
-
-                    await worker.setParameters({
-                        tessedit_pageseg_mode: '7', // single text line
-                        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-'
-                    });
-
-                    let registration = '';
-                    for (const src of regSources) {
-                        if (!src.canvas) continue;
-                        const upFactor = src.canvas.width < 800 ? 3 : 2;
-                        const variant = makeOcrVariant(upscaleCanvas(src.canvas, upFactor), src.invert);
-                        const attempt = await worker.recognize(variant);
-                        const cleaned = fixRegOcr((attempt.data.text || '').toUpperCase());
-                        const m = cleaned.match(REG_PAT);
-                        if (m) { registration = m[0]; break; }
-                    }
-
-                    // Last resort: scan the full FMS text (with confusion mapping)
-                    if (!registration) {
-                        const m = fixRegOcr(fmsText.toUpperCase()).match(REG_PAT);
-                        if (m) registration = m[0];
-                    }
-
-                    // Reset worker params for any future passes
-                    await worker.setParameters({
-                        tessedit_pageseg_mode: '3',
-                        tessedit_char_whitelist: ''
-                    });
-
-                    // DEP/DEST: four letters slash four letters
-                    const depDest = fmsText.match(/([A-Z]{4})\s*\/\s*([A-Z]{4})/);
-
-                    // Time extraction — column-position approach.
-                    //
-                    // The ACARS layout puts OUT and OFF on the SAME data line:
-                    //   OUT/FUEL        OFF/FUEL          <- header line
-                    //   00:33/025.1     00:46/024.7       <- data line (left=OUT, right=OFF)
-                    //   IN/FUEL         ON/FUEL           <- header line
-                    //   **:**/*****     **:**/*****       <- data line (left=IN, right=ON)
-                    //
-                    // Keyword-proximity search always grabs the wrong column because both
-                    // times appear after the same header keyword region.
-                    //
-                    // Strategy: split OCR text into lines, find lines that contain exactly
-                    // two HH:MM/fuel patterns — the left one is col-A, right one is col-B.
-                    // Then use header lines immediately above to label col-A and col-B.
-                    
-                    const TIME_FUEL_PAT = /(\d{2}:\d{2})\/\s*\d+\.?\d*/g;
-
-                    const lines = fmsText.split('\n').map(l => l.trim()).filter(l => l.length > 0);
-                    
-                    let out = '', off = '', inn = '', on = '';
-
-                    // Helper: fix common Tesseract OCR digit confusions in times.
-                    // In low-light cockpit shots, '0' is frequently read as '2' or '8',
-                    // and '6' as '8'. We correct by cross-referencing the paired time:
-                    // OUT and OFF appear on the same line — if one looks wrong relative
-                    // to the other, try substituting the first digit.
-                    const fixOcrTime = (t) => {
-                        if (!t) return t;
-                        // Times on this aircraft are always UTC, valid range 00-23
-                        const [h, m] = t.split(':').map(Number);
-                        if (h > 23) {
-                            // First digit is likely a misread — try '0' substitution
-                            const fixed = '0' + t[1] + ':' + t.slice(3);
-                            const [fh] = fixed.split(':').map(Number);
-                            if (fh <= 23) return fixed;
-                        }
-                        return t;
-                    };
-
-                    // Pair reconciliation: OUT→OFF (and ON→IN) gaps are taxi
-                    // times — realistically 0 to 2 hours. If the gap is
-                    // implausible, one time's first digit was likely misread
-                    // (Tesseract reads '0' as '2' or '8' in low light). Try a
-                    // '0' substitution on each side and keep the combination
-                    // that produces a plausible taxi gap. Genuine
-                    // over-midnight pairs (23:50→00:10) stay untouched.
-                    const toMin = (t) => {
-                        const [h, m] = t.split(':').map(Number);
-                        return h * 60 + m;
-                    };
-                    const gapMin = (a, b) => (toMin(b) - toMin(a) + 1440) % 1440;
-                    const zeroFirst = (t) => '0' + t.slice(1);
-                    const PLAUSIBLE_GAP = 120; // minutes
-
-                    const reconcileTimePair = (first, second) => {
-                        if (!first || !second) return [first, second];
-                        if (gapMin(first, second) <= PLAUSIBLE_GAP) return [first, second];
-                        // Try correcting the first time
-                        const f2 = zeroFirst(first);
-                        if (f2 !== first && gapMin(f2, second) <= PLAUSIBLE_GAP) return [f2, second];
-                        // Try correcting the second time
-                        const s2 = zeroFirst(second);
-                        if (s2 !== second && gapMin(first, s2) <= PLAUSIBLE_GAP) return [first, s2];
-                        // Try correcting both
-                        if (f2 !== first && s2 !== second && gapMin(f2, s2) <= PLAUSIBLE_GAP) return [f2, s2];
-                        return [first, second];
-                    };
-
-                    for (let i = 0; i < lines.length; i++) {
-                        const line = lines[i];
-                        const matches = [...line.matchAll(TIME_FUEL_PAT)];
-                        
-                        if (matches.length >= 2) {
-                            // Two time/fuel pairs on one line — left col and right col
-                            const leftTime  = fixOcrTime(matches[0][1]);
-                            const rightTime = fixOcrTime(matches[1][1]);
-                            
-                            // Look at header line above to determine which pair this is.
-                            // Also check two lines above in case OCR merged a blank line.
-                            const h1 = i > 0 ? lines[i-1].toUpperCase() : '';
-                            const h2 = i > 1 ? lines[i-2].toUpperCase() : '';
-                            const headerAbove = h1 + ' ' + h2;
-                            
-                            if (headerAbove.includes('OUT') && headerAbove.includes('OFF')) {
-                                out = leftTime;
-                                off = rightTime;
-                            } else if (headerAbove.includes('IN') && headerAbove.includes('ON')) {
-                                inn = leftTime;
-                                on  = rightTime;
-                            } else if (headerAbove.includes('BLOCK') || headerAbove.includes('FLIGHT')) {
-                                // BLOCK/FLIGHT line — ignore
-                            } else {
-                                // No clear header — fill in order
-                                if (!out && !off) { out = leftTime; off = rightTime; }
-                                else if (!inn && !on) { inn = leftTime; on = rightTime; }
-                            }
-                        } else if (matches.length === 1) {
-                            const h1 = i > 0 ? lines[i-1].toUpperCase() : '';
-                            const h2 = i > 1 ? lines[i-2].toUpperCase() : '';
-                            const headerAbove = h1 + ' ' + h2;
-                            const singleTime = fixOcrTime(matches[0][1]);
-                            if (headerAbove.includes('OUT') && !out) out = singleTime;
-                            else if (headerAbove.includes('OFF') && !off) off = singleTime;
-                            else if (headerAbove.includes('IN') && !inn) inn = singleTime;
-                            else if (headerAbove.includes('ON') && !on) on = singleTime;
-                        }
-                    }
-
-                    // Reconcile pairs: OUT→OFF is taxi-out, ON→IN is taxi-in.
-                    // Corrects first-digit OCR misreads that survive per-time
-                    // validation (e.g. 00:33 read as 20:33 — a valid hour, but
-                    // an impossible 4h taxi against OFF 00:46).
-                    [out, off] = reconcileTimePair(out, off);
-                    [on, inn]  = reconcileTimePair(on, inn);
-
-                    const result = {
-                        registration: registration,
-                        tailNumber: '',
-                        from: depDest ? depDest[1] : '',
-                        to: depDest ? depDest[2] : '',
-                        out: out,
-                        off: off,
-                        on: on,
-                        in: inn
-                    };
-
-                    if (registration) {
-                        const known = aircraftRegistry.find(a => a.registration.toUpperCase() === registration);
-                        if (known) {
-                            result.tailNumber = known.tailNumber;
-                            setOcrResult(result);
-                            setCaptureStep('review');
-                        } else {
-                            setOcrResult(result);
-                            setCaptureStep('tailEntry');
-                        }
-                    } else {
-                        setOcrResult(result);
-                        setCaptureStep('review');
-                    }
-                } catch (err) {
-                    setCaptureError('OCR failed: ' + err.message);
-                    setCaptureStep('review');
-                    setOcrResult({ registration: '', tailNumber: '', from: '', to: '', out: '', off: '', on: '', in: '' });
-                }
+            const runManual = () => {
+                if (manualPts.length < 2 || !photoFile) return;
+                const [a, b] = manualPts;
+                const rect = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) };
+                setManualPts([]);
+                processPhoto(photoFile, rect);
             };
 
-            const confirmTailEntry = () => {
-                if (!tailEntryValue.trim()) { alert('Enter a tail number to continue'); return; }
-                const newEntry = { registration: ocrResult.registration, tailNumber: tailEntryValue.trim().toUpperCase() };
-                setAircraftRegistry(prev => {
-                    if (prev.find(a => a.registration === newEntry.registration)) return prev;
-                    return [...prev, newEntry];
-                });
-                setOcrResult(prev => ({ ...prev, tailNumber: newEntry.tailNumber }));
-                setCaptureStep('review');
-            };
-
-            const retakeRegistration = () => {
-                setCapturedRegCanvas(null);
-                setOcrResult(null);
-                startCapture();
+            const pickKnownAircraft = (a) => {
+                setOcrResult(prev => ({ ...prev, registration: a.registration, tailNumber: a.tailNumber }));
             };
 
             const applyOcrToForm = () => {
+                const id = Date.now();
+                const shown = { ...pickFields(ocrResult._shown || {}) };
+                setOcrLog(prev => [...prev, {
+                    id, ts: new Date().toISOString(),
+                    ocr: { ...pickFields(ocrResult._ocr || {}) },
+                    shown,
+                    reviewed: pickFields(ocrResult),
+                    final: null,
+                    verified: ocrResult.verified, readMs: ocrResult.readMs, changed: ocrResult.changed || [],
+                    rosterLeg: ocrResult.rosterLeg || '', raw: ocrResult.raw || ''
+                }].slice(-OCR_LOG_MAX));
+                setPendingOcrId(id);
                 setCurrentFlight(prev => ({
                     ...prev,
+                    flightNo: ocrResult.flightNo || prev.flightNo,
+                    date: ocrResult.date || prev.date,
                     registration: ocrResult.registration || prev.registration,
                     tailNumber: ocrResult.tailNumber || prev.tailNumber,
                     from: ocrResult.from || prev.from,
@@ -1031,6 +1530,219 @@
             // Sort flights by date (newest first)
             const sortedFlights = [...flights].sort((a, b) => new Date(b.date) - new Date(a.date));
 
+            // ---------- OCR learning ----------
+            useEffect(() => {
+                try { localStorage.setItem(OCR_LOG_KEY, JSON.stringify(ocrLog.slice(-OCR_LOG_MAX))); } catch (e) {}
+                PR.setLearned(buildOcrModel(ocrLog).conf);
+            }, [ocrLog]);
+            const ocrModel = useMemo(() => buildOcrModel(ocrLog), [ocrLog]);
+            const ocrSummary = useMemo(() => ocrStats(ocrLog), [ocrLog]);
+
+            const finishOcrLog = (saved) => {
+                if (!pendingOcrId) return;
+                const fin = pickFields(saved);
+                setOcrLog(prev => prev.map(e => e.id === pendingOcrId ? { ...e, final: fin, savedAt: Date.now() } : e));
+                setPendingOcrId(null);
+            };
+
+            const exportOcrLog = async () => {
+                const name = 'logbook-ocr-log-' + new Date().toISOString().slice(0, 10) + '.json';
+                const text = JSON.stringify({ app: 'pilot-logbook-ocr-log', exportedAt: new Date().toISOString(), model: ocrModel, log: ocrLog }, null, 1);
+                try {
+                    const file = new File([text], name, { type: 'application/json' });
+                    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: 'Logbook OCR log' }); return; }
+                } catch (e) { if (e && e.name === 'AbortError') return; }
+                const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+                const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 5000);
+            };
+
+            // ---------- Roster ----------
+            useEffect(() => { try { localStorage.setItem('pilotLogRosterUrl', rosterUrl); localStorage.setItem('pilotLogRosterProxy', rosterProxy); } catch (e) {} }, [rosterUrl, rosterProxy]);
+            useEffect(() => { try { if (roster) localStorage.setItem(ROSTER_KEY, JSON.stringify(roster)); } catch (e) {} }, [roster]);
+
+            const applyRosterText = (text, how) => {
+                const parsed = parseIcs(text);
+                setRoster({ fetchedAt: Date.now(), how, legs: parsed.legs, other: parsed.other.slice(0, 200), events: parsed.events });
+                setRosterMsg('Roster updated: ' + parsed.legs.length + ' flight legs found in ' + parsed.events + ' calendar events' + (how === 'file' ? ' (from file).' : '.'));
+            };
+
+            const refreshRoster = async (quiet) => {
+                if (!rosterUrl) { if (!quiet) setRosterMsg('Paste your roster link first.'); return; }
+                setRosterBusy(true);
+                try {
+                    const { text, how } = await fetchRosterText(rosterUrl, rosterProxy);
+                    applyRosterText(text, how);
+                } catch (err) {
+                    if (!quiet) setRosterMsg('Could not download the roster (' + err.message + '). The NAVBLUE server probably blocks direct downloads from web apps — add a proxy URL below, or use "Import .ics file".');
+                } finally { setRosterBusy(false); }
+            };
+
+            const importRosterFile = async (e) => {
+                const f = e.target.files && e.target.files[0];
+                e.target.value = '';
+                if (!f) return;
+                try {
+                    const text = await f.text();
+                    if (!/BEGIN:VCALENDAR/.test(text)) throw new Error('not an .ics calendar file');
+                    applyRosterText(text, 'file');
+                } catch (err) { setRosterMsg('Import failed: ' + err.message); }
+            };
+
+            // Auto-refresh when the app opens (at most every 6 h)
+            useEffect(() => {
+                if (rosterUrl && navigator.onLine && (!roster || Date.now() - roster.fetchedAt > 6 * 3600000)) refreshRoster(true);
+                // eslint-disable-next-line
+            }, []);
+
+            const legDate = (l) => useLocalTime ? l.dateLocal : l.dateUTC;
+            const isLegLogged = (l) => flights.some(f => f.from === l.from && f.to === l.to && Math.abs(new Date(f.date + 'T12:00:00Z') - new Date(legDate(l) + 'T12:00:00Z')) <= 86400000);
+            const rosterChoices = useMemo(() => {
+                if (!roster || !roster.legs) return [];
+                const today = new Date(); const lo = new Date(today.getTime() - 14 * 86400000), hi = new Date(today.getTime() + 2 * 86400000);
+                return roster.legs.filter(l => { const d = new Date(l.startISO); return d >= lo && d <= hi && !l.deadhead && !isLegLogged(l); });
+                // eslint-disable-next-line
+            }, [roster, flights, useLocalTime]);
+
+            const lastAircraft = () => { const f = flights.find(x => x.aircraft); return f ? { aircraft: f.aircraft, aircraftInfo: f.aircraftInfo || null } : null; };
+            const useRosterLeg = (l) => {
+                const ac = lastAircraft();
+                setCurrentFlight(prev => ({
+                    ...prev,
+                    date: legDate(l), from: l.from, to: l.to, flightNo: l.flightNo,
+                    ...(prev.aircraft || !ac ? {} : ac)
+                }));
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+            };
+
+            // ---------- Backup / restore ----------
+            useEffect(() => {
+                try { const lb = localStorage.getItem('pilotLogLastBackup'); if (lb) setLastBackup(JSON.parse(lb)); } catch (e) {}
+                // Ask the browser not to evict this app's data when storage is tight
+                try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+                // Warm the OCR engine shortly after load so the first photo read is faster
+                const t = setTimeout(() => { try { getOcrWorker(); } catch (e) {} }, 300);
+                return () => clearTimeout(t);
+            }, []);
+
+            const backupAgeDays = lastBackup ? Math.floor((Date.now() - lastBackup.ts) / 86400000) : null;
+            const backupOverdue = flights.length > 0 && (!lastBackup || backupAgeDays >= 7 || flights.length - (lastBackup.count || 0) >= 5);
+
+            // ---------- Lossless full export / restore ----------
+            // The file holds the app's raw stored data byte-for-byte (every pilotLog* key), plus a
+            // SHA-256 checksum and a summary, so a restore can prove nothing was lost or altered.
+            const sha256Hex = async (text) => {
+                try {
+                    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+                    return 'sha256:' + [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+                } catch (e) {
+                    let h = 2166136261; for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); }
+                    return 'fnv1a:' + (h >>> 0).toString(16);
+                }
+            };
+            const summarize = (fl, crew, ac, log) => {
+                const sum = (k) => Math.round(fl.reduce((t, f) => t + (parseFloat(f[k]) || 0), 0) * 100) / 100;
+                return { flights: fl.length, crew: crew.length, aircraft: ac.length, ocrLog: log.length, totalTime: sum('totalTime'), pic: sum('pic'), night: sum('night'), day: sum('day') };
+            };
+            const SKIP_KEYS = ['pilotLogPreRestore', 'pilotLogLastBackup'];
+
+            const downloadBackup = async () => {
+                try {
+                    const store = {};
+                    for (let i = 0; i < localStorage.length; i++) {
+                        const k = localStorage.key(i);
+                        if (k && k.startsWith('pilotLog') && !SKIP_KEYS.includes(k)) store[k] = localStorage.getItem(k);
+                    }
+                    // make sure the core data is exactly what is on screen right now
+                    store.pilotLogFlights = JSON.stringify(flights);
+                    store.pilotLogCrewMembers = JSON.stringify(crewMembers);
+                    store.pilotLogAircraftRegistry = JSON.stringify(aircraftRegistry);
+                    const settings = { useLocalTime };
+                    const payload = {
+                        app: 'pilot-logbook', format: 'full-v2', version: 2, exportedAt: new Date().toISOString(),
+                        summary: summarize(flights, crewMembers, aircraftRegistry, ocrLog),
+                        settings, store,
+                        checksum: await sha256Hex(JSON.stringify({ store, settings }))
+                    };
+                    const name = 'pilot-logbook-full-export-' + new Date().toISOString().slice(0, 10) + '.json';
+                    const text = JSON.stringify(payload, null, 1);
+                    const file = new File([text], name, { type: 'application/json' });
+                    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+                        await navigator.share({ files: [file], title: 'Pilot Logbook full export' });   // iOS: Save to Files / AirDrop / email
+                    } else {
+                        const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+                        const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+                        setTimeout(() => URL.revokeObjectURL(url), 5000);
+                    }
+                    const lb = { ts: Date.now(), count: flights.length };
+                    try { localStorage.setItem('pilotLogLastBackup', JSON.stringify(lb)); } catch (e) {}
+                    setLastBackup(lb);
+                    const sm = payload.summary;
+                    setBackupMsg('Full export saved: ' + sm.flights + ' flights, ' + sm.totalTime.toFixed(1) + ' h total, ' + sm.crew + ' crew, ' + sm.aircraft + ' aircraft, ' + sm.ocrLog + ' OCR log entries.');
+                } catch (err) {
+                    if (err && err.name === 'AbortError') return;   // user closed the share sheet
+                    setBackupMsg('Export failed: ' + err.message);
+                }
+            };
+
+            // Read any backup file (new full-v2 or the older v1) into one shape
+            const readBackupFile = async (text) => {
+                const data = JSON.parse(text);
+                if (!data || data.app !== 'pilot-logbook') throw new Error('This is not a Pilot Logbook backup file.');
+                const j = (k, d) => { try { return data.store && data.store[k] != null ? JSON.parse(data.store[k]) : d; } catch (e) { return d; } };
+                let out, checksum = 'none';
+                if (data.version === 2 && data.store) {
+                    const calc = await sha256Hex(JSON.stringify({ store: data.store, settings: data.settings }));
+                    checksum = calc === data.checksum ? 'ok' : 'MISMATCH';
+                    out = {
+                        flights: j('pilotLogFlights', []), crew: j('pilotLogCrewMembers', []), aircraft: j('pilotLogAircraftRegistry', []),
+                        ocrLog: j('pilotLogOcrLog', []), roster: j('pilotLogRoster', null),
+                        rosterUrl: data.store.pilotLogRosterUrl || '', rosterProxy: data.store.pilotLogRosterProxy || '',
+                        useLocalTime: !!(data.settings && data.settings.useLocalTime)
+                    };
+                } else if (Array.isArray(data.flights)) {
+                    out = { flights: data.flights, crew: data.crewMembers || [], aircraft: data.aircraftRegistry || [], ocrLog: data.ocrLog || [], roster: null,
+                            rosterUrl: data.rosterUrl || '', rosterProxy: data.rosterProxy || '', useLocalTime: !!data.useLocalTime };
+                } else throw new Error('Backup file has no flights.');
+                const actual = summarize(out.flights, out.crew, out.aircraft, out.ocrLog);
+                const flightKey = (x) => [x.date, x.out, x.off, x.on, x.in, x.from, x.to, x.registration || x.tailNumber].join('|');
+                const have = new Set(flights.map(flightKey));
+                return { ...out, checksum, expected: data.summary || null, actual, newFlights: out.flights.filter(x => !have.has(flightKey(x))).length, version: data.version || 1 };
+            };
+
+            const restoreBackup = async (e) => {
+                const f = e.target.files && e.target.files[0];
+                e.target.value = '';
+                if (!f) return;
+                try { setRestoreStage(await readBackupFile(await f.text())); setBackupMsg(''); }
+                catch (err) { setBackupMsg('Restore failed: ' + err.message); }
+            };
+
+            const applyRestore = (mode) => {
+                const st = restoreStage; if (!st) return;
+                // Safety net: snapshot what is on the device right now before changing anything
+                try { localStorage.setItem('pilotLogPreRestore', JSON.stringify({ at: new Date().toISOString(), flights, crewMembers, aircraftRegistry, ocrLog })); } catch (e2) {}
+                const mergeBy = (cur, inc, keyFn) => { const h = new Set(cur.map(keyFn)); return [...cur, ...(inc || []).filter(x => !h.has(keyFn(x)))]; };
+                const flightKey = (x) => [x.date, x.out, x.off, x.on, x.in, x.from, x.to, x.registration || x.tailNumber].join('|');
+                if (mode === 'replace') {
+                    setFlights(st.flights); setCrewMembers(st.crew); setAircraftRegistry(st.aircraft); setOcrLog(st.ocrLog.slice(-OCR_LOG_MAX));
+                    if (st.roster) setRoster(st.roster);
+                    setRosterUrl(st.rosterUrl); setRosterProxy(st.rosterProxy); setUseLocalTime(st.useLocalTime);
+                    setBackupMsg('Replaced everything: ' + st.actual.flights + ' flights, ' + st.actual.totalTime.toFixed(1) + ' h total. A snapshot of the previous data was kept on this device.');
+                } else {
+                    const have = new Set(flights.map(flightKey));
+                    const add = st.flights.filter(x => !have.has(flightKey(x)));
+                    setFlights(prev => [...prev, ...add]);
+                    setCrewMembers(prev => mergeBy(prev, st.crew, x => JSON.stringify(x)));
+                    setAircraftRegistry(prev => mergeBy(prev, st.aircraft, x => (x.registration || '') + '|' + (x.tailNumber || '')));
+                    setOcrLog(prev => mergeBy(prev, st.ocrLog, x => String(x.id)).slice(-OCR_LOG_MAX));
+                    if (st.rosterUrl && !rosterUrl) setRosterUrl(st.rosterUrl);
+                    if (st.rosterProxy && !rosterProxy) setRosterProxy(st.rosterProxy);
+                    setBackupMsg('Merged: added ' + add.length + ' flights; nothing on this device was removed.');
+                }
+                setRestoreStage(null);
+            };
+
             const exportToCSV = () => {
                 const headers = ['Date','Aircraft','Type','Engine','Engines','Tail','Registration','From','To','OUT','OFF','ON','IN','Flight','Air','PIC','SIC','SIM PIC','SIM SIC','Day','Night','IFR','DayTO','NightTO','DayLdg','NightLdg','Appr','Crew','Role','Remarks'];
                 const rows = flights.map(f => [
@@ -1095,6 +1807,12 @@
                                     <Settings />
                                 </button>
                             </div>
+                            {backupOverdue && (
+                                <div className="mt-3 p-3 bg-amber-50 border border-amber-300 rounded-lg flex items-center justify-between gap-3">
+                                    <span className="text-sm text-amber-900">{lastBackup ? 'Last backup ' + backupAgeDays + ' day(s) ago' : 'No backup yet'} — your log only lives on this phone.</span>
+                                    <button onClick={downloadBackup} className="px-3 py-1 bg-amber-600 text-white rounded text-sm whitespace-nowrap">Back up now</button>
+                                </div>
+                            )}
                             <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mt-4 p-4 bg-blue-50 rounded-lg">
                                 <div><div className="text-sm text-gray-600">Total Time</div><div className="text-2xl font-bold text-black">{totals.totalTime.toFixed(1)}</div></div>
                                 <div><div className="text-sm text-gray-600">PIC / SIM</div><div className="text-2xl font-bold text-black">{totals.pic.toFixed(1)} / {totals.simPIC.toFixed(1)}</div></div>
@@ -1152,6 +1870,48 @@
                             <div className="bg-white rounded-lg shadow-lg p-6">
                                 <h2 className="text-xl font-bold mb-4">Settings</h2>
                                 <div className="space-y-4">
+                                    <div className="p-4 bg-gray-50 rounded-lg">
+                                        <div className="font-medium text-sm mb-1">Full export &amp; restore (lossless)</div>
+                                        <div className="text-xs text-gray-600 mb-3">{lastBackup ? 'Last backup: ' + new Date(lastBackup.ts).toLocaleString() + ' (' + lastBackup.count + ' flights)' : 'No backup made yet.'} One file with every flight, crew member, aircraft, the OCR log and settings — exactly as stored, with a checksum. Save it to Files/iCloud or email it to yourself.</div>
+                                        <div className="flex gap-2 flex-wrap">
+                                            <button onClick={downloadBackup} className="px-3 py-2 bg-gray-800 text-white rounded-lg text-sm">Full export</button>
+                                            <button onClick={() => restoreInputRef.current && restoreInputRef.current.click()} className="px-3 py-2 bg-gray-200 rounded-lg text-sm">Restore from file…</button>
+                                        </div>
+                                        {backupMsg && <div className="text-xs mt-2 text-gray-700">{backupMsg}</div>}
+                                    </div>
+                                    <div className="p-4 bg-sky-50 rounded-lg">
+                                        <div className="font-medium text-sm mb-1">Roster subscription</div>
+                                        <div className="text-xs text-gray-600 mb-2">Paste your NAVBLUE roster link (webcal://…). Rostered legs appear on the Log Flight card and are used to check photo reads. Nothing is logged until you save it.</div>
+                                        <input type="text" value={rosterUrl} onChange={(e) => setRosterUrl(e.target.value)} placeholder="webcal://poe.noc.vmc.navblue.cloud/…" className="w-full px-3 py-2 border rounded-lg text-xs mb-2" autoCapitalize="off" autoCorrect="off" spellCheck={false} />
+                                        <input type="text" value={rosterProxy} onChange={(e) => setRosterProxy(e.target.value)} placeholder="Proxy URL (only if direct download fails)" className="w-full px-3 py-2 border rounded-lg text-xs mb-2" autoCapitalize="off" autoCorrect="off" spellCheck={false} />
+                                        <div className="flex gap-2 flex-wrap">
+                                            <button onClick={() => refreshRoster(false)} disabled={rosterBusy} className="px-3 py-2 bg-sky-700 text-white rounded-lg text-sm disabled:opacity-50">{rosterBusy ? 'Downloading…' : 'Refresh roster'}</button>
+                                            <button onClick={() => rosterFileRef.current && rosterFileRef.current.click()} className="px-3 py-2 bg-gray-200 rounded-lg text-sm">Import .ics file…</button>
+                                            {roster && <button onClick={() => setShowRosterDebug(!showRosterDebug)} className="px-3 py-2 bg-gray-200 rounded-lg text-sm">{showRosterDebug ? 'Hide' : 'Show'} what was read</button>}
+                                        </div>
+                                        {rosterMsg && <div className="text-xs mt-2 text-gray-700">{rosterMsg}</div>}
+                                        {roster && <div className="text-xs mt-1 text-gray-500">Last update {new Date(roster.fetchedAt).toLocaleString()} · {roster.legs.length} legs · {(roster.other || []).length} other events</div>}
+                                        {roster && showRosterDebug && (
+                                            <div className="mt-2 max-h-64 overflow-auto text-xs bg-white border rounded p-2 font-mono">
+                                                <div className="font-sans font-medium mb-1">Flight legs</div>
+                                                {roster.legs.map(l => <div key={l.uid}>{l.dateUTC} {l.std}-{l.sta}Z {l.flightNo} {l.from}→{l.to}{l.deadhead ? ' DH' : ''} <span className="text-gray-400">“{l.summary}”</span></div>)}
+                                                <div className="font-sans font-medium mt-2 mb-1">Not recognised as flights</div>
+                                                {(roster.other || []).map((o, i) => <div key={i} className="text-gray-500">{o.start.slice(0, 16)} “{o.summary}”</div>)}
+                                            </div>
+                                        )}
+                                    </div>
+                                    <div className="p-4 bg-gray-50 rounded-lg">
+                                        <div className="font-medium text-sm mb-1">Photo reading — correction log</div>
+                                        <div className="text-xs text-gray-600 mb-2">
+                                            {ocrSummary.reads === 0 ? 'No saved photo reads yet. Every photo you import and save is logged: what OCR read vs what you saved. Your corrections are learned automatically.' : (
+                                                <span>Last {ocrSummary.reads} saved reads — right first time: times {ocrSummary.times ?? '–'}%, airports {ocrSummary.airports ?? '–'}%, registration {ocrSummary.registration ?? '–'}%, date {ocrSummary.date ?? '–'}%.<br />Learned: {Object.keys(ocrModel.airports).length} airport fixes, {Object.keys(ocrModel.map.registration).length} registration fixes, {Object.values(ocrModel.conf).reduce((a, o) => a + Object.keys(o).length, 0)} digit swaps.</span>
+                                            )}
+                                        </div>
+                                        <div className="flex gap-2 flex-wrap">
+                                            <button onClick={exportOcrLog} disabled={!ocrLog.length} className="px-3 py-2 bg-gray-800 text-white rounded-lg text-sm disabled:opacity-40">Export log</button>
+                                            <button onClick={() => { if (window.confirm('Clear the correction log and everything learned from it?')) setOcrLog([]); }} disabled={!ocrLog.length} className="px-3 py-2 bg-gray-200 rounded-lg text-sm disabled:opacity-40">Clear</button>
+                                        </div>
+                                    </div>
                                     <div className="flex items-center gap-3 p-4 bg-blue-50 rounded-lg">
                                         <input 
                                             type="checkbox" 
@@ -1203,9 +1963,22 @@
                             <div className="flex items-center justify-between mb-4">
                                 <h2 className="text-xl font-bold">{editingFlight ? 'Edit Flight' : 'Log Flight'}</h2>
                                 <button onClick={startCapture} className="flex items-center gap-2 px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-medium">
-                                    <Camera />Photo Capture
+                                    <Camera />Import Photo
                                 </button>
                             </div>
+                            {!editingFlight && rosterChoices.length > 0 && (
+                                <div className="mb-4 p-3 bg-sky-50 border border-sky-200 rounded-lg">
+                                    <div className="text-xs font-medium text-sky-900 mb-2">From your roster — tap to prefill ({rosterChoices.length} not logged yet)</div>
+                                    <div className="flex flex-wrap gap-2">
+                                        {rosterChoices.slice().reverse().slice(0, 12).map(l => (
+                                            <button key={l.uid} onClick={() => useRosterLeg(l)} className={'px-2 py-1 rounded border text-xs text-left ' + (currentFlight.flightNo === l.flightNo && currentFlight.date === legDate(l) ? 'bg-sky-600 text-white border-sky-600' : 'bg-white border-sky-300')}>
+                                                <div className="font-medium">{legDate(l).slice(5)} · {l.flightNo || 'Flight'}</div>
+                                                <div>{l.from}→{l.to} · {l.std}Z</div>
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
                             {captureError && captureStep === null && (
                                 <div className="mb-4 p-3 bg-red-50 text-red-700 text-sm rounded-lg">{captureError}</div>
                             )}
@@ -1356,6 +2129,9 @@
                                     <button onClick={printLogbook} disabled={flights.length === 0} className="flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-lg text-sm disabled:bg-gray-300">
                                         <Printer />Print
                                     </button>
+                                    <button onClick={downloadBackup} disabled={flights.length === 0} className="flex items-center gap-2 px-4 py-2 bg-gray-800 text-white rounded-lg text-sm disabled:bg-gray-300">
+                                        <Save />Backup
+                                    </button>
                                     <button onClick={exportToCSV} disabled={flights.length === 0} className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm disabled:bg-gray-300">
                                         <Download />CSV
                                     </button>
@@ -1398,107 +2174,129 @@
                         </div>
                     </div>
 
-                    {/* ============ PHOTO CAPTURE OVERLAY ============ */}
-                    {(captureStep === 'registration' || captureStep === 'fms') && (
-                        <div className="capture-overlay">
-                            <video ref={videoRef} autoPlay playsInline muted className="capture-video"></video>
-                            <div
-                                className="guide-box"
-                                style={{
-                                    left: `${GUIDE_BOXES[captureStep].xPct * 100}%`,
-                                    top: `${GUIDE_BOXES[captureStep].yPct * 100}%`,
-                                    width: `${GUIDE_BOXES[captureStep].wPct * 100}%`,
-                                    height: `${GUIDE_BOXES[captureStep].hPct * 100}%`
-                                }}
-                            ></div>
-                            <div className="capture-label">
-                                {captureStep === 'registration'
-                                    ? 'Step 1 of 2: Align REGISTRATION plate in the box'
-                                    : 'Step 2 of 2: Align ACARS / FMS screen in the box'}
-                            </div>
-                            <button className="capture-cancel" onClick={cancelCapture}>Cancel</button>
-                            <button className="capture-shutter" onClick={handleShutter}></button>
-                        </div>
-                    )}
-
-                    {captureStep === 'processing' && (
-                        <div className="capture-overlay items-center justify-center">
-                            <div className="text-white text-lg font-medium">Reading photo… (OCR processing)</div>
-                        </div>
-                    )}
-
-                    {captureStep === 'tailEntry' && ocrResult && (
+                    {/* ============ PHOTO IMPORT ============ */}
+                    {restoreStage && (
                         <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex items-center justify-center p-4">
                             <div className="bg-white rounded-lg shadow-lg p-6 max-w-sm w-full">
-                                <h3 className="text-lg font-bold mb-2">New Registration Detected</h3>
-                                <p className="text-sm text-gray-600 mb-1">Registration: <strong>{ocrResult.registration || '(not read)'}</strong></p>
-                                <p className="text-sm text-gray-600 mb-4">This tail hasn't been flown before — enter the tail number to link it for next time.</p>
-                                <input
-                                    type="text"
-                                    value={tailEntryValue}
-                                    onChange={(e) => setTailEntryValue(e.target.value)}
-                                    placeholder="Tail Number"
-                                    className="w-full px-3 py-2 border rounded-lg mb-4"
-                                    autoFocus
-                                />
-                                <div className="flex gap-2">
-                                    <button onClick={confirmTailEntry} className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg font-medium">Save & Continue</button>
-                                    <button onClick={cancelCapture} className="px-4 py-2 bg-gray-300 rounded-lg">Cancel</button>
+                                <h3 className="text-lg font-bold mb-2">Restore from file</h3>
+                                <div className="text-sm text-gray-700 space-y-1 mb-3">
+                                    <div>File: <b>{restoreStage.actual.flights}</b> flights · <b>{restoreStage.actual.totalTime.toFixed(1)}</b> h · {restoreStage.actual.crew} crew · {restoreStage.actual.aircraft} aircraft · {restoreStage.actual.ocrLog} OCR log</div>
+                                    <div>This device now: <b>{flights.length}</b> flights · <b>{totals.totalTime.toFixed(1)}</b> h</div>
+                                    <div>{restoreStage.newFlights} of the file's flights are not on this device yet.</div>
+                                </div>
+                                {restoreStage.checksum === 'ok' && <div className="mb-3 p-2 bg-green-50 text-green-800 text-xs rounded">✓ Checksum matches — the file is complete and unaltered.</div>}
+                                {restoreStage.checksum === 'MISMATCH' && <div className="mb-3 p-2 bg-red-50 text-red-700 text-xs rounded">⚠ Checksum does not match — the file was changed or damaged after export. Check the numbers above before using it.</div>}
+                                {restoreStage.checksum === 'none' && <div className="mb-3 p-2 bg-yellow-50 text-yellow-800 text-xs rounded">Older backup format — no checksum to verify.</div>}
+                                {restoreStage.expected && (restoreStage.expected.flights !== restoreStage.actual.flights || Math.abs(restoreStage.expected.totalTime - restoreStage.actual.totalTime) > 0.01) && <div className="mb-3 p-2 bg-red-50 text-red-700 text-xs rounded">⚠ The file's own summary ({restoreStage.expected.flights} flights, {restoreStage.expected.totalTime} h) differs from what it contains.</div>}
+                                <div className="flex flex-col gap-2">
+                                    <button onClick={() => applyRestore('merge')} className="px-4 py-2 bg-blue-600 text-white rounded-lg font-medium">Merge — add missing flights only</button>
+                                    <button onClick={() => { if (window.confirm('Replace ALL data on this device with the file? A snapshot of the current data is kept first.')) applyRestore('replace'); }} className="px-4 py-2 bg-gray-800 text-white rounded-lg font-medium">Replace everything with the file</button>
+                                    <button onClick={() => setRestoreStage(null)} className="px-4 py-2 bg-gray-200 rounded-lg">Cancel</button>
                                 </div>
                             </div>
                         </div>
                     )}
+                    {captureStep === 'processing' && (
+                        <div className="fixed inset-0 bg-black bg-opacity-80 z-50 flex flex-col items-center justify-center p-6 text-center">
+                            {photoPreview && <img src={photoPreview} alt="" className="max-h-64 rounded-lg mb-4 opacity-80" />}
+                            <div className="text-white text-lg font-medium">Reading photo…</div>
+                            <div className="text-gray-300 text-sm mt-1">{captureProgress}</div>
+                            <button onClick={cancelCapture} className="mt-6 px-4 py-2 bg-gray-600 text-white rounded-lg text-sm">Cancel</button>
+                        </div>
+                    )}
 
-                    {captureStep === 'review' && ocrResult && (
+                    {captureStep === 'manual' && (
+                        <div className="fixed inset-0 bg-black z-50 flex flex-col">
+                            <div className="text-white p-3 text-sm text-center">
+                                {manualPts.length === 0 ? 'Tap the TOP-LEFT corner of the ACARS screen' : manualPts.length === 1 ? 'Now tap the BOTTOM-RIGHT corner' : 'Looks good? Tap Read.'}
+                            </div>
+                            <div className="flex-1 overflow-auto flex items-center justify-center p-2">
+                                <div className="relative inline-block" onClick={handleManualTap} style={{ touchAction: 'manipulation' }}>
+                                    <img src={photoPreview} alt="" style={{ maxWidth: '100%', maxHeight: '72vh', display: 'block' }} />
+                                    {manualPts.length > 0 && (() => {
+                                        const a = manualPts[0], b = manualPts[1] || manualPts[0];
+                                        return <div style={{ position: 'absolute', left: (Math.min(a.x, b.x) * 100) + '%', top: (Math.min(a.y, b.y) * 100) + '%', width: (Math.abs(a.x - b.x) * 100) + '%', height: (Math.abs(a.y - b.y) * 100) + '%', border: '3px solid #10b981', background: 'rgba(16,185,129,0.15)', pointerEvents: 'none', minWidth: 8, minHeight: 8 }}></div>;
+                                    })()}
+                                </div>
+                            </div>
+                            <div className="flex gap-2 p-3">
+                                <button onClick={() => setManualPts([])} className="px-4 py-2 bg-gray-600 text-white rounded-lg text-sm">Reset</button>
+                                <button onClick={() => setCaptureStep('review')} className="px-4 py-2 bg-gray-600 text-white rounded-lg text-sm">Back</button>
+                                <button onClick={runManual} disabled={manualPts.length < 2} className="flex-1 px-4 py-2 bg-emerald-600 text-white rounded-lg font-medium disabled:opacity-40">Read</button>
+                            </div>
+                        </div>
+                    )}
+
+                    {captureStep === 'review' && ocrResult && (() => {
+                        const chg = (k) => (ocrResult.changed || []).includes(k) ? ' border-amber-400 bg-amber-50' : '';
+                        const regKnown = ocrResult.registration && aircraftRegistry.find(a => (a.registration || '').toUpperCase() === ocrResult.registration.toUpperCase());
+                        return (
                         <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex items-center justify-center p-4 overflow-y-auto">
                             <div className="bg-white rounded-lg shadow-lg p-6 max-w-md w-full my-8">
-                                <h3 className="text-lg font-bold mb-1">Review Captured Data</h3>
-                                <p className="text-xs text-gray-500 mb-4">Confirm or correct before applying to the flight form.</p>
-                                {captureError && <div className="mb-3 p-2 bg-yellow-50 text-yellow-800 text-xs rounded">{captureError}</div>}
+                                <h3 className="text-lg font-bold mb-1">Review Photo Data</h3>
+                                {ocrResult.verified === 2 ? (
+                                    <div className="mb-3 p-2 bg-green-50 text-green-800 text-xs rounded">✓ Times verified — BLOCK and FLIGHT on the screen match the OUT/OFF/ON/IN times.{(ocrResult.changed || []).length > 0 ? ' Amber fields were auto-corrected (checksum, roster or your past edits).' : ''}</div>
+                                ) : (
+                                    <div className="mb-3 p-2 bg-yellow-50 text-yellow-800 text-xs rounded">{captureError || 'Not verified — check every time against the screen.'}</div>
+                                )}
+                                {ocrResult.rosterLeg && <div className="mb-3 p-2 bg-sky-50 text-sky-900 text-xs rounded">Matched rostered flight {ocrResult.rosterLeg} — date and airports taken from the roster.</div>}
+                                {photoPreview && <img src={photoPreview} alt="" className="w-full max-h-40 object-contain rounded mb-3 bg-gray-100" />}
                                 <div className="grid grid-cols-2 gap-3">
                                     <div className="col-span-2">
-                                        <label className="block text-xs font-medium mb-1">Registration</label>
-                                        <input type="text" value={ocrResult.registration} onChange={(e) => updateOcrField('registration', e.target.value.toUpperCase())} className="w-full px-3 py-2 border rounded-lg" />
+                                        <label className="block text-xs font-medium mb-1">Date (screen shows day {ocrResult.day || '?'} only)</label>
+                                        <input type="date" value={ocrResult.date || ''} onChange={(e) => updateOcrField('date', e.target.value)} className={'w-full px-3 py-2 border rounded-lg' + chg('date')} />
                                     </div>
                                     <div className="col-span-2">
-                                        <label className="block text-xs font-medium mb-1">Tail Number</label>
-                                        <input type="text" value={ocrResult.tailNumber} onChange={(e) => updateOcrField('tailNumber', e.target.value.toUpperCase())} className="w-full px-3 py-2 border rounded-lg" />
+                                        <label className="block text-xs font-medium mb-1">Registration</label>
+                                        <input type="text" value={ocrResult.registration} onChange={(e) => {
+                                            const v = e.target.value.toUpperCase();
+                                            const hit = aircraftRegistry.find(a => (a.registration || '').toUpperCase() === v);
+                                            setOcrResult(prev => ({ ...prev, registration: v, tailNumber: hit ? hit.tailNumber : prev.tailNumber }));
+                                        }} className="w-full px-3 py-2 border rounded-lg" placeholder="C-XXXX" />
+                                        {!regKnown && aircraftRegistry.length > 0 && (
+                                            <div className="flex flex-wrap gap-1 mt-2">
+                                                {aircraftRegistry.slice().sort((x, y) => (x.registration || '').localeCompare(y.registration || '')).map((a, i) => (
+                                                    <button key={i} onClick={() => pickKnownAircraft(a)} className="px-2 py-1 bg-gray-100 border rounded text-xs">{a.registration} · {a.tailNumber}</button>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                    <div className="col-span-2">
+                                        <label className="block text-xs font-medium mb-1">Tail Number{ocrResult.registration && !regKnown ? ' — new registration: enter it to link for next time' : ''}</label>
+                                        <input type="text" value={ocrResult.tailNumber} onChange={(e) => updateOcrField('tailNumber', e.target.value.toUpperCase())} className={'w-full px-3 py-2 border rounded-lg' + (ocrResult.registration && !regKnown && !ocrResult.tailNumber ? ' border-blue-400 bg-blue-50' : '')} />
                                     </div>
                                     <div>
                                         <label className="block text-xs font-medium mb-1">From</label>
-                                        <input type="text" value={ocrResult.from} onChange={(e) => updateOcrField('from', e.target.value.toUpperCase())} className="w-full px-3 py-2 border rounded-lg" />
+                                        <input type="text" value={ocrResult.from} onChange={(e) => updateOcrField('from', e.target.value.toUpperCase())} className={'w-full px-3 py-2 border rounded-lg' + chg('from')} />
                                     </div>
                                     <div>
                                         <label className="block text-xs font-medium mb-1">To</label>
-                                        <input type="text" value={ocrResult.to} onChange={(e) => updateOcrField('to', e.target.value.toUpperCase())} className="w-full px-3 py-2 border rounded-lg" />
+                                        <input type="text" value={ocrResult.to} onChange={(e) => updateOcrField('to', e.target.value.toUpperCase())} className={'w-full px-3 py-2 border rounded-lg' + chg('to')} />
                                     </div>
-                                    <div>
-                                        <label className="block text-xs font-medium mb-1">OUT</label>
-                                        <input type="time" value={ocrResult.out} onChange={(e) => updateOcrField('out', e.target.value)} className="w-full px-3 py-2 border rounded-lg" />
-                                    </div>
-                                    <div>
-                                        <label className="block text-xs font-medium mb-1">OFF</label>
-                                        <input type="time" value={ocrResult.off} onChange={(e) => updateOcrField('off', e.target.value)} className="w-full px-3 py-2 border rounded-lg" />
-                                    </div>
-                                    <div>
-                                        <label className="block text-xs font-medium mb-1">ON</label>
-                                        <input type="time" value={ocrResult.on} onChange={(e) => updateOcrField('on', e.target.value)} className="w-full px-3 py-2 border rounded-lg" />
-                                    </div>
-                                    <div>
-                                        <label className="block text-xs font-medium mb-1">IN</label>
-                                        <input type="time" value={ocrResult.in} onChange={(e) => updateOcrField('in', e.target.value)} className="w-full px-3 py-2 border rounded-lg" />
-                                    </div>
+                                    {['out', 'off', 'on', 'in'].map(k => (
+                                        <div key={k}>
+                                            <label className="block text-xs font-medium mb-1">{k.toUpperCase()}</label>
+                                            <input type="time" value={ocrResult[k]} onChange={(e) => updateOcrField(k, e.target.value)} className={'w-full px-3 py-2 border rounded-lg' + chg(k)} />
+                                        </div>
+                                    ))}
+                                    {(ocrResult.block || ocrResult.flight) && (
+                                        <div className="col-span-2 text-xs text-gray-500">Screen shows BLOCK {ocrResult.block || '—'} · FLIGHT {ocrResult.flight || '—'}</div>
+                                    )}
                                 </div>
                                 <div className="flex gap-2 mt-5">
                                     <button onClick={applyOcrToForm} className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg font-medium">Apply to Flight Form</button>
                                 </div>
                                 <div className="flex gap-2 mt-2">
-                                    <button onClick={retakeRegistration} className="flex-1 px-3 py-2 bg-gray-200 rounded-lg text-sm">Retake Photos</button>
+                                    <button onClick={() => { setManualPts([]); setCaptureStep('manual'); }} className="flex-1 px-3 py-2 bg-gray-200 rounded-lg text-sm">Select screen manually</button>
                                     <button onClick={cancelCapture} className="flex-1 px-3 py-2 bg-gray-200 rounded-lg text-sm">Discard</button>
                                 </div>
                             </div>
                         </div>
-                    )}
+                        );
+                    })()}
+                    <input ref={fileInputRef} type="file" accept="image/*" onChange={handlePhotoPicked} style={{ display: 'none' }} />
+                    <input ref={rosterFileRef} type="file" accept=".ics,text/calendar" onChange={importRosterFile} style={{ display: 'none' }} />
+                    <input ref={restoreInputRef} type="file" accept="application/json,.json" onChange={restoreBackup} style={{ display: 'none' }} />
                 </div>
             );
         }
